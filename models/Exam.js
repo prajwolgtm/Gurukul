@@ -104,6 +104,8 @@ const ExamSchema = new mongoose.Schema({
       default: 1,
       min: 0
     },
+    includeInResultTotal: { type: Boolean, default: true },
+    reportMarkType: { type: String, enum: ['total', 'oral', 'written'], default: 'total' },
     // Division-based marking (10 divisions × 10 marks = 100)
     divisions: [{
       name: {

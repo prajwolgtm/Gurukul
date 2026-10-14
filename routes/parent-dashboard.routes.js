@@ -6,6 +6,8 @@ import Student from '../models/Student.js';
 import ExamMarks from '../models/ExamMarks.js';
 import ExamResult from '../models/ExamResult.js';
 import Exam from '../models/Exam.js';
+import { buildReportExamQuery, buildResultReport } from '../utils/resultReport.js';
+import { loadReportEntries } from '../utils/resultReportData.js';
 
 const router = express.Router();
 
@@ -173,83 +175,26 @@ router.get('/exam-marks', auth, permit(ROLES.PARENT), async (req, res) => {
       });
     }
 
-    // Build exam query
-    let examQuery = { isDeleted: { $ne: true } };
-    if (academicYear) examQuery.academicYear = academicYear;
-    if (term) examQuery.semester = term;
-    if (examType) examQuery.examType = examType;
-
-    const exams = await Exam.find(examQuery).select('_id');
-    const examIds = exams.map(e => e._id);
-
-    // Get exam marks
-    let marksQuery = { 
-      student: student._id,
-      isDeleted: { $ne: true }
-    };
-    if (examIds.length > 0) {
-      marksQuery.exam = { $in: examIds };
-    }
-
-    const marksEntries = await ExamMarks.find(marksQuery)
-      .populate('exam', 'name examName examType examDate academicYear semester')
-      .populate('subjectMarks.subject', 'name code')
-      .sort({ 'exam.examDate': -1 });
-
-    // Also get ExamResult entries if available
-    const resultEntries = await ExamResult.find({
-      student: student._id,
-      exam: examIds.length > 0 ? { $in: examIds } : { $exists: true }
-    })
-      .populate('exam', 'name examName examType examDate academicYear semester')
-      .populate('subjectMarks.subject', 'name code')
-      .sort({ 'exam.examDate': -1 });
-
-    // Combine and format results
-    const allResults = [];
-    const examMap = new Map();
-
-    // Process ExamMarks
-    marksEntries.forEach(entry => {
-      const examId = entry.exam?._id?.toString();
-      if (!examMap.has(examId)) {
-        examMap.set(examId, {
-          exam: entry.exam,
-          marks: entry,
-          type: 'ExamMarks'
-        });
-      }
-    });
-
-    // Process ExamResult
-    resultEntries.forEach(entry => {
-      const examId = entry.exam?._id?.toString();
-      if (!examMap.has(examId)) {
-        examMap.set(examId, {
-          exam: entry.exam,
-          marks: entry,
-          type: 'ExamResult'
-        });
-      }
-    });
-
-    examMap.forEach((value, examId) => {
-      const entry = value.marks;
-      allResults.push({
-        examId: entry.exam?._id,
-        examName: entry.exam?.name || entry.exam?.examName || 'N/A',
-        examType: entry.exam?.examType || 'N/A',
-        examDate: entry.exam?.examDate,
-        academicYear: entry.exam?.academicYear || entry.exam?.semester || 'N/A',
-        totalMarksObtained: entry.totalMarksObtained || entry.marks?.obtained || 0,
-        totalMaxMarks: entry.totalMaxMarks || entry.marks?.total || 0,
-        overallPercentage: entry.overallPercentage || entry.marks?.percentage || 0,
-        overallGrade: entry.overallGrade || entry.result?.grade || 'N/A',
-        isPassed: entry.isPassed || entry.result?.isPass || false,
-        subjectMarks: entry.subjectMarks || entry.marks?.subjectMarks || [],
-        attendance: entry.isPresent !== false ? 'present' : 'absent'
-      });
-    });
+    const exams = await Exam.find(buildReportExamQuery({ academicYear, term, examType })).select('_id');
+    const entries = await loadReportEntries({ student: student._id, exam: { $in: exams.map(exam => exam._id) } }, true);
+    const allResults = entries.map(entry => {
+      const report = buildResultReport(entry.exam, entry);
+      return {
+        examId: entry.exam._id,
+        examName: entry.exam.name || entry.exam.examName,
+        examType: entry.exam.examType,
+        examDate: entry.exam.examDate,
+        academicYear: entry.exam.academicYear,
+        totalMarksObtained: report.complete ? report.total : null,
+        totalMaxMarks: report.maximum,
+        overallPercentage: report.percentage,
+        overallGrade: report.grade || '-',
+        isPassed: report.status === 'Pass',
+        resultStatus: report.status,
+        subjectMarks: report.rows.map(row => ({ subject: row.id, subjectName: row.name, marksObtained: row.obtained, maxMarks: row.maximum, remarks: row.remarks, status: row.status })),
+        attendance: report.status === 'Absent' ? 'absent' : 'present'
+      };
+    }).sort((a, b) => new Date(b.examDate || 0) - new Date(a.examDate || 0));
 
     res.json({
       success: true,

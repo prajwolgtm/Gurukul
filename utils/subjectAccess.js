@@ -12,7 +12,9 @@ export const buildExamSubjectsWithTeachers = async (subjectConfigs) => {
     const result = {
       subject: subjectId,
       maxMarks: source.maxMarks || 100,
-      passingMarks: source.passingMarks || 40,
+      passingMarks: source.passingMarks ?? 40,
+      includeInResultTotal: source.includeInResultTotal !== false,
+      reportMarkType: ['oral', 'written'].includes(source.reportMarkType) ? source.reportMarkType : 'total',
       weightage: source.weightage || 1,
       useDivisions: Boolean(source.useDivisions),
       divisions: [] ,
