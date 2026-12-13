@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import express from 'express';
+import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import router from '../routes/requests.routes.js';
+import Student from '../models/Student.js';
+import SubDepartment from '../models/SubDepartment.js';
+import User from '../models/User.js';
+import LeaveRequest from '../models/LeaveRequest.js';
+import '../models/Batch.js';
+import { requestParentContact } from '../utils/leaveAccess.js';
+
+test('staff can request for parents without bypassing scope, approval or parent isolation', async () => {
+  process.env.JWT_SECRET = 'isolated-test-secret';
+  const mongo = await MongoMemoryServer.create();
+  let server;
+  try {
+    await mongoose.connect(mongo.getUri());
+    const id = () => new mongoose.Types.ObjectId();
+    const admin = id(), principal = id(), coordinator = id(), parent = id(), otherParent = id(), branch = id(), student = id(), other = id();
+    await User.collection.insertMany([{ _id: admin, fullName: 'Admin' }, { _id: principal, fullName: 'Principal' }, { _id: coordinator, fullName: 'Coordinator' }, { _id: parent, fullName: 'Parent' }].map(user => ({ ...user, email: `${user._id}@example.test` })));
+    await SubDepartment.collection.insertOne({ _id: branch, coordinator });
+    await Student.collection.insertMany([
+      { _id: student, fullName: 'Example Child', admissionNo: '1/2026', status: 'active', isActive: true, subDepartments: [branch], linkedStudent: parent },
+      { _id: other, fullName: 'Outside Branch', admissionNo: '2/2026', status: 'active', isActive: true, subDepartments: [] }
+    ]);
+    const app = express(); app.use(express.json()); app.use('/requests', router);
+    server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    const call = async (role, path, body, userId = admin, method = body ? 'POST' : 'GET') => {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/requests${path}`, {
+        method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwt.sign({ id: String(userId), role }, process.env.JWT_SECRET)}` },
+        body: body ? JSON.stringify(body) : undefined
+      });
+      return { status: response.status, body: await response.json() };
+    };
+    const payload = { studentId: String(student), leaveType: 'personal', startDate: '2099-01-01', endDate: '2099-01-02', startTime: '10:00', endTime: '17:00', reason: 'Family visit', emergencyContact: { name: 'Actual Parent', phone: '9800000000' }, status: 'approved' };
+    for (const role of ['Parent', 'Security', 'Teacher', 'HOD']) assert.equal((await call(role, '/leave/on-behalf', payload)).status, 403);
+    assert.equal((await call('Coordinator', '/leave/on-behalf', { ...payload, studentId: String(other) }, coordinator)).status, 403);
+    assert.equal((await call('Admin', '/leave/on-behalf', { ...payload, startDate: '2099-02-30' })).status, 400);
+    assert.equal((await call('Admin', '/leave/on-behalf', { ...payload, endDate: '2098-01-01' })).status, 400);
+    assert.equal((await call('Admin', '/leave/on-behalf', { ...payload, startTime: '25:00' })).status, 400);
+    const list = await call('Coordinator', '/leave/on-behalf/students', undefined, coordinator);
+    assert.deepEqual(list.body.students.map(s => s._id), [String(student)]);
+    assert.equal((await call('Admin', '/leave/on-behalf/students?search=.*')).body.students.length, 0);
+    for (const [role, actor] of [['Admin', admin], ['Principal', principal], ['Coordinator', coordinator]]) {
+      const result = await call(role, '/leave/on-behalf', payload, actor);
+      assert.equal(result.status, 201, JSON.stringify(result.body));
+      assert.equal(result.body.leaveRequest.status, 'pending');
+      assert.equal(result.body.leaveRequest.requestedBy, String(actor));
+      assert.equal(result.body.leaveRequest.qrPass?.qrData, null);
+      assert.equal(requestParentContact(result.body.leaveRequest).name, 'Actual Parent');
+    }
+    const owned = await call('Parent', '/leave', undefined, parent);
+    assert.equal(owned.body.data.length, 3);
+    assert.equal((await call('Parent', '/leave', undefined, otherParent)).body.data.length, 0);
+    const requestId = owned.body.data[0].id;
+    const approval = await call('Coordinator', `/leave/${requestId}/review`, { action: 'approve' }, coordinator, 'PUT');
+    assert.equal(approval.status, 200, JSON.stringify(approval.body));
+    const approved = await LeaveRequest.findById(requestId);
+    assert.ok(approved.qrPass.qrData);
+    assert.equal(approved.status, 'approved');
+    assert.equal(approved.qrPass.entryTime, null);
+    const parentView = await call('Parent', '/leave', undefined, parent);
+    assert.ok(parentView.body.data.find(r => r.id === requestId).qrPass.qrData);
+    const parentCreated = await call('Parent', '/leave', { ...payload, studentId: String(other) }, parent);
+    assert.equal(parentCreated.status, 201, JSON.stringify(parentCreated.body));
+    const ownRequest = await LeaveRequest.findById(parentCreated.body.leaveRequest.id);
+    assert.equal(String(ownRequest.student), String(student));
+    assert.equal(ownRequest.onBehalfOfParent, false);
+    const gateView = await call('Security', `/verify-qr/${approved.requestId}`);
+    assert.equal(gateView.status, 200, JSON.stringify(gateView.body));
+    assert.equal(gateView.body.request.parent.name, 'Actual Parent');
+  } finally {
+    if (server) await new Promise(resolve => server.close(resolve));
+    await mongoose.disconnect(); await mongo.stop();
+  }
+});

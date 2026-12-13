@@ -10,8 +10,11 @@ import { permit } from '../middleware/rbac.js';
 import { ROLES } from '../utils/roles.js';
 import { getAcademicYearFromDate, getAcademicYearDates } from '../utils/academicYear.js';
 import { buildIndiaDateTime, formatIndiaDateTime } from '../utils/indiaTime.js';
+import staffLeaveRouter from './staff-leave.routes.js';
+import { parentLeaveScope, requestParentContact } from '../utils/leaveAccess.js';
 
 const router = express.Router();
+router.use('/leave/on-behalf', staffLeaveRouter);
 
 const GATE_ROLES = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR, ROLES.SECURITY, ROLES.CARETAKER];
 const CHILD_EXIT_APPROVERS = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR];
@@ -277,7 +280,7 @@ router.get('/leave', auth, async (req, res) => {
 
     // Filter based on user role
     if (userRole === ROLES.PARENT) {
-      query.requestedBy = userId;
+      Object.assign(query, await parentLeaveScope(req.user));
     } else if (userRole === ROLES.ADMIN || userRole === ROLES.PRINCIPAL) {
       // Can see all requests
     } else if (userRole === ROLES.COORDINATOR) {
@@ -378,6 +381,7 @@ router.get('/leave', auth, async (req, res) => {
             activeSubDepartments: Array.isArray(req.student?.subDepartments) ? req.student.subDepartments : []
           },
           requestedBy: req.requestedBy,
+          onBehalfOfParent: req.onBehalfOfParent,
           leaveType: req.leaveType,
           startDate: req.startDate,
           endDate: req.endDate,
@@ -423,6 +427,7 @@ router.get('/leave', auth, async (req, res) => {
           activeSubDepartments: Array.isArray(req.student?.subDepartments) ? req.student.subDepartments : []
         },
         requestedBy: req.requestedBy,
+        onBehalfOfParent: req.onBehalfOfParent,
         leaveType: req.leaveType,
         startDate: req.startDate,
         endDate: req.endDate,
@@ -579,6 +584,11 @@ router.put('/leave/:id/review', auth, async (req, res) => {
 
     if (reviewerRole === ROLES.ADMIN || reviewerRole === ROLES.PRINCIPAL) {
       hasAuthority = true;
+    } else if (reviewerRole === ROLES.COORDINATOR) {
+      hasAuthority = !!await SubDepartment.findOne({
+        _id: { $in: leaveRequest.student.subDepartments.map(branch => branch._id || branch) },
+        coordinator: reviewerId
+      });
     } else if (reviewerRole === ROLES.HOD) {
       const department = await Department.findOne({ 
         _id: leaveRequest.student.department?._id || leaveRequest.student.department,
@@ -1339,7 +1349,7 @@ router.get('/dashboard', auth, async (req, res) => {
 
     // Filter based on user role (same logic as individual routes)
     if (userRole === ROLES.PARENT) {
-      leaveQuery.requestedBy = userId;
+      Object.assign(leaveQuery, await parentLeaveScope(req.user));
       visitQuery.requestedBy = userId;
     } else if (userRole === ROLES.ADMIN || userRole === ROLES.PRINCIPAL) {
       // Can see all requests
@@ -1519,7 +1529,7 @@ router.put('/leave/:id/cancel', auth, permit(ROLES.PARENT), async (req, res) => 
 
     const leaveRequest = await LeaveRequest.findOne({
       _id: id,
-      requestedBy: parentId,
+      ...await parentLeaveScope(req.user),
       status: 'pending'
     });
 
@@ -1684,11 +1694,7 @@ router.get('/gate/inside-visitors', auth, permit(...GATE_ROLES), async (req, res
           requestId: request.requestId,
           type: 'leave',
           gateStatus: getLeaveGateStatus(request),
-          parent: {
-            name: request.requestedBy?.fullName,
-            email: request.requestedBy?.email,
-            phone: request.requestedBy?.phone
-          },
+          parent: requestParentContact(request),
           student: request.student ? {
             name: request.student.fullName,
             admissionNo: request.student.admissionNo
@@ -1782,10 +1788,7 @@ router.put('/gate/visit/:id/checkout', auth, permit(...GATE_ROLES), async (req, 
         requestId: request.requestId,
         entryTime: request.qrPass.entryTime,
         exitTime: request.qrPass.exitTime,
-        parent: {
-          name: request.requestedBy?.fullName,
-          phone: request.requestedBy?.phone
-        },
+        parent: requestParentContact(request),
         student: request.student ? {
           name: request.student.fullName,
           admissionNo: request.student.admissionNo
@@ -1870,10 +1873,7 @@ router.put('/gate/leave/:id/approve-child-exit', auth, permit(...CHILD_EXIT_APPR
         gateStatus: getLeaveGateStatus(request),
         expectedDropAt: request.qrPass.expectedDropAt,
         qrPass: getLeaveQrPassResponse(request.qrPass),
-        parent: {
-          name: request.requestedBy?.fullName,
-          phone: request.requestedBy?.phone
-        },
+        parent: requestParentContact(request),
         student: request.student ? {
           name: request.student.fullName,
           admissionNo: request.student.admissionNo
@@ -2101,11 +2101,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
           name: request.student.fullName,
           admissionNo: request.student.admissionNo
         } : null,
-        parent: {
-          name: request.requestedBy.fullName,
-          email: request.requestedBy.email,
-          phone: request.requestedBy.phone
-        }
+        parent: requestParentContact(request)
       }
     };
 
@@ -2217,11 +2213,7 @@ router.get('/verify-qr/:requestId', auth, permit(...GATE_ROLES), async (req, res
           name: request.student.fullName,
           admissionNo: request.student.admissionNo
         } : null,
-        parent: {
-          name: request.requestedBy.fullName,
-          email: request.requestedBy.email,
-          phone: request.requestedBy.phone
-        },
+        parent: requestParentContact(request),
         qrPass: requestType === 'leave' ? getLeaveQrPassResponse(request.qrPass) : {
           validUntil: request.qrPass.validUntil,
           isUsed: request.qrPass.isUsed,

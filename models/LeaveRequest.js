@@ -16,12 +16,14 @@ const LeaveRequestSchema = withTimestamps(new mongoose.Schema({
     required: [true, 'Student is required']
   },
   
-  // Parent who is making the request
+  // Actual submitting user, including staff submitting on a parent's behalf.
   requestedBy: {
     type: oid,
     ref: 'User',
     required: [true, 'Requesting parent is required']
   },
+  onBehalfOfParent: { type: Boolean, default: false },
+  parentContact: { name: String, phone: String, email: String },
   
   // Leave Details
   leaveType: {
