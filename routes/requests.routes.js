@@ -10,11 +10,12 @@ import { permit } from '../middleware/rbac.js';
 import { ROLES } from '../utils/roles.js';
 import { getAcademicYearFromDate, getAcademicYearDates } from '../utils/academicYear.js';
 import { buildIndiaDateTime, formatIndiaDateTime } from '../utils/indiaTime.js';
-import staffLeaveRouter from './staff-leave.routes.js';
-import { parentLeaveScope, requestParentContact } from '../utils/leaveAccess.js';
+import staffLeaveRouter, { staffVisitRouter } from './staff-leave.routes.js';
+import { parentLeaveScope, requestParentContact, staffStudentScope } from '../utils/leaveAccess.js';
 
 const router = express.Router();
 router.use('/leave/on-behalf', staffLeaveRouter);
+router.use('/visit/on-behalf', staffVisitRouter);
 
 const GATE_ROLES = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR, ROLES.SECURITY, ROLES.CARETAKER];
 const CHILD_EXIT_APPROVERS = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR];
@@ -897,7 +898,7 @@ router.get('/visit', auth, async (req, res) => {
 
     // Filter based on user role
     if (userRole === ROLES.PARENT) {
-      query.requestedBy = userId;
+      Object.assign(query, await parentLeaveScope(req.user, true));
     } else if (userRole === ROLES.ADMIN || userRole === ROLES.PRINCIPAL) {
       // Can see all requests
     } else if (userRole === ROLES.COORDINATOR) {
@@ -1043,6 +1044,14 @@ router.get('/visit', auth, async (req, res) => {
           reviewComments: req.reviewComments,
           isToday: req.isToday,
           isOverdue: req.isOverdue,
+          qrPass: req.qrPass ? {
+            qrCode: req.qrPass.qrCode,
+            qrData: req.qrPass.qrData,
+            validUntil: req.qrPass.validUntil,
+            entryTime: req.qrPass.entryTime,
+            exitTime: req.qrPass.exitTime,
+            isUsed: req.qrPass.isUsed
+          } : null,
           createdAt: req.createdAt
         })),
         pagination: {
@@ -1184,6 +1193,9 @@ router.put('/visit/:id/review', auth, async (req, res) => {
 
     if (reviewerRole === ROLES.ADMIN || reviewerRole === ROLES.PRINCIPAL) {
       hasAuthority = true;
+    } else if (reviewerRole === ROLES.COORDINATOR) {
+      hasAuthority = String(visitRequest.personToMeet?._id || visitRequest.personToMeet) === reviewerId ||
+        !!(visitRequest.student && await Student.exists({ _id: visitRequest.student._id, ...await staffStudentScope(req.user) }));
     } else if (reviewerRole === ROLES.HOD) {
       // Can approve if it's their department or if they're the person to meet
       if (visitRequest.personToMeet?.toString() === reviewerId) {
@@ -1350,7 +1362,7 @@ router.get('/dashboard', auth, async (req, res) => {
     // Filter based on user role (same logic as individual routes)
     if (userRole === ROLES.PARENT) {
       Object.assign(leaveQuery, await parentLeaveScope(req.user));
-      visitQuery.requestedBy = userId;
+      Object.assign(visitQuery, await parentLeaveScope(req.user, true));
     } else if (userRole === ROLES.ADMIN || userRole === ROLES.PRINCIPAL) {
       // Can see all requests
     } else if (userRole === ROLES.COORDINATOR) {
@@ -1711,11 +1723,7 @@ router.get('/gate/inside-visitors', auth, permit(...GATE_ROLES), async (req, res
         requestId: request.requestId,
         type: 'visit',
         gateStatus: 'visitor_inside',
-        parent: {
-          name: request.requestedBy?.fullName,
-          email: request.requestedBy?.email,
-          phone: request.requestedBy?.phone
-        },
+        parent: requestParentContact(request),
         student: request.student ? {
           name: request.student.fullName,
           admissionNo: request.student.admissionNo

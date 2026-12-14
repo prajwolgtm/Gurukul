@@ -10,12 +10,12 @@ export async function staffStudentScope(user) {
   return { subDepartments: { $in: branches.map(branch => branch._id) } };
 }
 
-export async function parentLeaveScope(user) {
+export async function parentLeaveScope(user, delegatedOnly = false) {
   const links = [{ linkedStudent: user.id }];
   const email = user.email?.trim().toLowerCase();
   if (email) links.push({ guardianEmail: email, linkedStudent: null, email: { $ne: email } });
   const students = await Student.find({ $or: links }).select('_id');
-  return { $or: [{ requestedBy: user.id }, { student: { $in: students.map(s => s._id) } }] };
+  return { $or: [{ requestedBy: user.id }, { student: { $in: students.map(s => s._id) }, ...(delegatedOnly ? { onBehalfOfParent: true } : {}) }] };
 }
 
 export function requestParentContact(request) {

@@ -72,6 +72,23 @@ test('staff can request for parents without bypassing scope, approval or parent 
     const gateView = await call('Security', `/verify-qr/${approved.requestId}`);
     assert.equal(gateView.status, 200, JSON.stringify(gateView.body));
     assert.equal(gateView.body.request.parent.name, 'Actual Parent');
+    const visit = {
+      studentId: String(student), visitType: 'meet_student', preferredDate: '2099-01-01',
+      startTime: '10:00', endTime: '11:00', purpose: 'Family visit', numberOfVisitors: 2,
+      emergencyContact: payload.emergencyContact
+    };
+    assert.equal((await call('Security', '/visit/on-behalf', visit)).status, 403);
+    assert.equal((await call('Coordinator', '/visit/on-behalf', { ...visit, studentId: String(other) }, coordinator)).status, 403);
+    assert.equal((await call('Admin', '/visit/on-behalf', { ...visit, endTime: '09:00' })).status, 400);
+    const created = await call('Coordinator', '/visit/on-behalf', visit, coordinator);
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.equal(created.body.visitRequest.status, 'pending');
+    const visitId = created.body.visitRequest._id;
+    const reviewed = await call('Coordinator', `/visit/${visitId}/review`, { action: 'approve' }, coordinator, 'PUT');
+    assert.equal(reviewed.status, 200, JSON.stringify(reviewed.body));
+    const visits = await call('Parent', '/visit', undefined, parent);
+    assert.ok(visits.body.data.find(item => item.id === visitId)?.qrPass?.qrData);
+    assert.equal((await call('Parent', '/visit', undefined, otherParent)).body.data.length, 0);
   } finally {
     if (server) await new Promise(resolve => server.close(resolve));
     await mongoose.disconnect(); await mongo.stop();

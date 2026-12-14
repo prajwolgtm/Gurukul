@@ -17,6 +17,9 @@ const VisitRequestSchema = withTimestamps(new mongoose.Schema({
   },
   
   // Student they want to visit (if applicable)
+  onBehalfOfParent: { type: Boolean, default: false },
+  parentContact: { name: String, phone: String, email: String },
+
   student: {
     type: oid,
     ref: 'Student'
@@ -394,4 +397,4 @@ VisitRequestSchema.statics.getPendingVisits = function(filters = {}) {
     .sort({ priority: 1, createdAt: 1 });
 };
 
-export default mongoose.model('VisitRequest', VisitRequestSchema); 
+export default mongoose.model('VisitRequest', VisitRequestSchema);
