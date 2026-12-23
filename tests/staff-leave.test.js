@@ -5,10 +5,14 @@ import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import router from '../routes/requests.routes.js';
+import examRouter from '../routes/exam-management.routes.js';
+import Subject from '../models/Subject.js';
+import Exam from '../models/Exam.js';
 import Student from '../models/Student.js';
 import SubDepartment from '../models/SubDepartment.js';
 import User from '../models/User.js';
 import LeaveRequest from '../models/LeaveRequest.js';
+import VisitRequest from '../models/VisitRequest.js';
 import '../models/Batch.js';
 import { requestParentContact } from '../utils/leaveAccess.js';
 
@@ -17,7 +21,7 @@ test('staff can request for parents without bypassing scope, approval or parent 
   const mongo = await MongoMemoryServer.create();
   let server;
   try {
-    await mongoose.connect(mongo.getUri());
+    await mongoose.connect(mongo.getUri(), { autoIndex: false });
     const id = () => new mongoose.Types.ObjectId();
     const admin = id(), principal = id(), coordinator = id(), parent = id(), otherParent = id(), branch = id(), student = id(), other = id();
     await User.collection.insertMany([{ _id: admin, fullName: 'Admin' }, { _id: principal, fullName: 'Principal' }, { _id: coordinator, fullName: 'Coordinator' }, { _id: parent, fullName: 'Parent' }].map(user => ({ ...user, email: `${user._id}@example.test` })));
@@ -26,7 +30,7 @@ test('staff can request for parents without bypassing scope, approval or parent 
       { _id: student, fullName: 'Example Child', admissionNo: '1/2026', status: 'active', isActive: true, subDepartments: [branch], linkedStudent: parent },
       { _id: other, fullName: 'Outside Branch', admissionNo: '2/2026', status: 'active', isActive: true, subDepartments: [] }
     ]);
-    const app = express(); app.use(express.json()); app.use('/requests', router);
+    const app = express(); app.use(express.json()); app.use('/requests', router); app.use('/requests/exams', examRouter);
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
     const call = async (role, path, body, userId = admin, method = body ? 'POST' : 'GET') => {
       const response = await fetch(`http://127.0.0.1:${server.address().port}/requests${path}`, {
@@ -89,6 +93,37 @@ test('staff can request for parents without bypassing scope, approval or parent 
     const visits = await call('Parent', '/visit', undefined, parent);
     assert.ok(visits.body.data.find(item => item.id === visitId)?.qrPass?.qrData);
     assert.equal((await call('Parent', '/visit', undefined, otherParent)).body.data.length, 0);
+    const parentVisit = await call('Parent', '/visit', {
+      visitType: 'meet_student', preferredDate: '2099-01-02', purpose: 'Visit child',
+      preferredStartTime: '09:00', preferredEndTime: '10:00',
+      visitors: [{ name: 'Parent', relationship: 'parent' }]
+    }, parent);
+    assert.equal(parentVisit.status, 201, JSON.stringify(parentVisit.body));
+    const pendingVisit = parentVisit.body.visitRequest.id;
+    assert.equal((await call('Admin', `/visit/${pendingVisit}/review`, { action: 'approve' }, admin, 'PUT')).status, 400);
+    assert.equal((await call('Admin', `/visit/${pendingVisit}/review`, { action: 'approve', approvedStartTime: '12:00', approvedEndTime: '13:00' }, admin, 'PUT')).status, 200);
+    const detailed = { ...visit, meetingTargets: ['veda_office','student'], visitReason: 'regular',
+      preferredEndDate: '2099-01-03', visitors: [{name:'Parent One'}, {name:'Parent Two'}], wantsShortOuting: true, vehicleDetails: 'TEST 123' };
+    assert.equal((await call('Coordinator','/visit/on-behalf',{...detailed,visitors:[]},coordinator)).status,400);
+    const detailedResult = await call('Coordinator','/visit/on-behalf',detailed,coordinator);
+    assert.equal(detailedResult.status,201,JSON.stringify(detailedResult.body));
+    const detailedId = detailedResult.body.visitRequest._id;
+    await VisitRequest.updateOne({_id:detailedId}, {$set:{'qrPass.entryTime':new Date(),'gateActors.entry':admin}});
+    const history = await call('Security','/gate/history?period=day');
+    assert.equal(history.status,200,JSON.stringify(history.body));
+    const recorded = history.body.data.find(r=>r.id===detailedId);
+    assert.equal(recorded.visitors.length,2);
+    assert.equal(recorded.gateActors.entry.fullName,'Admin');
+    assert.ok(history.body.lastVisit);
+    assert.equal((await call('Parent','/gate/history',undefined,otherParent)).body.total,0);
+    assert.ok((await call('Parent','/gate/history',undefined,parent)).body.data.some(r=>r.id===detailedId));
+    assert.equal((await call('Teacher','/gate/history')).status,403);
+    const unused = await Subject.create({name:'Unused archived',code:'UA1',isActive:false});
+    const linked = await Subject.create({name:'Linked archived',code:'LA1',isActive:false});
+    await Exam.collection.insertOne({subjects:[{subject:linked._id}]});
+    assert.equal((await call('Admin',`/exams/subjects/${unused._id}?permanent=true`,undefined,admin,'DELETE')).status,200);
+    assert.equal((await call('Admin',`/exams/subjects/${linked._id}?permanent=true`,undefined,admin,'DELETE')).status,409);
+    assert.ok(await Subject.exists({_id:linked._id}));
   } finally {
     if (server) await new Promise(resolve => server.close(resolve));
     await mongoose.disconnect(); await mongo.stop();

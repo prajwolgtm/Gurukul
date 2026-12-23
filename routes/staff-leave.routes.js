@@ -8,6 +8,7 @@ import { auth } from '../middleware/auth.js';
 import { permit } from '../middleware/rbac.js';
 import { LEAVE_CREATORS, staffStudentScope } from '../utils/leaveAccess.js';
 import { buildIndiaDateTime } from '../utils/indiaTime.js';
+import { parseVisitDetails } from '../utils/visitDetails.js';
 
 const router = express.Router();
 router.use(auth, permit(...LEAVE_CREATORS));
@@ -20,13 +21,18 @@ const validTime = value => typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\
 staffVisitRouter.post('/', async (req, res) => {
   try {
     const { studentId, visitType, preferredDate, startTime, endTime, purpose, emergencyContact, numberOfVisitors } = req.body;
+    let details = {};
+    if (req.body.meetingTargets !== undefined) {
+      try { details = parseVisitDetails(req.body); } catch (error) { return res.status(400).json({ success: false, message: error.message }); }
+    }
     if (!mongoose.isObjectIdOrHexString(studentId)) return res.status(400).json({ success: false, message: 'Select a student' });
     const student = await Student.findOne({ _id: studentId, isActive: true, status: 'active', ...await staffStudentScope(req.user) });
     if (!student) return res.status(403).json({ success: false, message: 'Student is unavailable or outside your assigned branches' });
-    if (!validDate(preferredDate) || !validTime(startTime) || !validTime(endTime) || endTime <= startTime ||
-        buildIndiaDateTime(preferredDate, startTime) < new Date()) {
+    if (!validDate(preferredDate) || (req.body.meetingTargets === undefined && (!validTime(startTime) || !validTime(endTime) || endTime <= startTime ||
+        buildIndiaDateTime(preferredDate, startTime) < new Date()))) {
       return res.status(400).json({ success: false, message: 'Enter a future visit date and a valid start and end time (IST)' });
     }
+    if (buildIndiaDateTime(preferredDate, '23:59') < new Date()) return res.status(400).json({ success: false, message: 'Visit date cannot be in the past' });
     const { name, phone } = emergencyContact || {};
     if (typeof name !== 'string' || !name.trim() || name.length > 150 || typeof phone !== 'string' || !phone.trim() || phone.length > 60 ||
         !Number.isInteger(numberOfVisitors) || numberOfVisitors < 1 || numberOfVisitors > 5) {
@@ -37,7 +43,7 @@ staffVisitRouter.post('/', async (req, res) => {
       student: student._id, requestedBy: req.user.id, onBehalfOfParent: true,
       parentContact: { name: name.trim(), phone: phone.trim(), email: student.guardianEmail },
       visitType, preferredDate: new Date(preferredDate), preferredStartTime: startTime, preferredEndTime: endTime,
-      purpose, numberOfVisitors, visitors: [{ name: name.trim(), phone: phone.trim(), relationship: 'guardian' }]
+      purpose, numberOfVisitors, visitors: [{ name: name.trim(), phone: phone.trim(), relationship: 'guardian' }], ...details
     });
     res.status(201).json({ success: true, visitRequest });
   } catch (error) {

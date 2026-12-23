@@ -12,8 +12,11 @@ import { getAcademicYearFromDate, getAcademicYearDates } from '../utils/academic
 import { buildIndiaDateTime, formatIndiaDateTime } from '../utils/indiaTime.js';
 import staffLeaveRouter, { staffVisitRouter } from './staff-leave.routes.js';
 import { parentLeaveScope, requestParentContact, staffStudentScope } from '../utils/leaveAccess.js';
+import { parseVisitDetails } from '../utils/visitDetails.js';
+import gateHistoryRouter from './gate-history.routes.js';
 
 const router = express.Router();
+router.use('/gate/history', gateHistoryRouter);
 router.use('/leave/on-behalf', staffLeaveRouter);
 router.use('/visit/on-behalf', staffVisitRouter);
 
@@ -717,11 +720,13 @@ router.put('/leave/:id/review', auth, async (req, res) => {
 // @access  Private
 router.post('/visit', auth, permit(ROLES.PARENT), async (req, res) => {
   try {
+    let details = {};
+    if (req.body.meetingTargets !== undefined) {
+      try { details = parseVisitDetails(req.body); } catch (error) { return res.status(400).json({ success: false, message: error.message }); }
+    }
     const {
       visitType,
       preferredDate,
-      preferredStartTime,
-      preferredEndTime,
       purpose,
       personToMeetId,
       numberOfVisitors = 1,
@@ -736,7 +741,7 @@ router.post('/visit', auth, permit(ROLES.PARENT), async (req, res) => {
 
     // Find the student linked to this parent (if visit is student-related)
     let student = null;
-    if (['meet_student', 'academic_discussion'].includes(visitType)) {
+    if (req.body.meetingTargets || ['meet_student', 'academic_discussion'].includes(visitType)) {
       // STRICT: Find student ONLY by linkedStudent or guardianEmail (NOT student's own email)
       const normalizedParentEmail = parentEmail?.trim();
       
@@ -801,10 +806,10 @@ router.post('/visit', auth, permit(ROLES.PARENT), async (req, res) => {
 
     // Validate preferred date
     const visitDate = new Date(preferredDate);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    if (visitDate < today) {
+    if (!preferredDate || Number.isNaN(visitDate.getTime())) {
+      return res.status(400).json({ success: false, message: 'Select a valid visit date' });
+    }
+    if (buildIndiaDateTime(preferredDate, '23:59') < new Date()) {
       return res.status(400).json({
         success: false,
         message: 'Visit date cannot be in the past'
@@ -832,8 +837,6 @@ router.post('/visit', auth, permit(ROLES.PARENT), async (req, res) => {
       student: student?._id,
       visitType,
       preferredDate: visitDate,
-      preferredStartTime,
-      preferredEndTime,
       purpose,
       personToMeet: personToMeetId,
       numberOfVisitors,
@@ -843,7 +846,8 @@ router.post('/visit', auth, permit(ROLES.PARENT), async (req, res) => {
         phone: req.user.phone 
       }],
       specialRequirements,
-      priority
+      priority,
+      ...details
     });
 
     // Populate the response
@@ -1026,6 +1030,8 @@ router.get('/visit', auth, async (req, res) => {
           } : null,
           requestedBy: req.requestedBy,
           visitType: req.visitType,
+          meetingTargets: req.meetingTargets, preferredEndDate: req.preferredEndDate,
+          wantsShortOuting: req.wantsShortOuting, vehicleDetails: req.vehicleDetails,
           preferredDate: req.preferredDate,
           preferredStartTime: req.preferredStartTime,
           preferredEndTime: req.preferredEndTime,
@@ -1097,6 +1103,8 @@ router.get('/visit', auth, async (req, res) => {
         } : null,
         requestedBy: req.requestedBy,
         visitType: req.visitType,
+        meetingTargets: req.meetingTargets, preferredEndDate: req.preferredEndDate,
+        wantsShortOuting: req.wantsShortOuting, vehicleDetails: req.vehicleDetails,
         preferredDate: req.preferredDate,
         preferredStartTime: req.preferredStartTime,
         preferredEndTime: req.preferredEndTime,
@@ -1258,6 +1266,20 @@ router.put('/visit/:id/review', auth, async (req, res) => {
     // Perform the action
     let updatedRequest;
     
+    if (action !== 'reject') {
+      const date = approvedDate || visitRequest.preferredDate;
+      const day = new Date(date);
+      if (visitRequest.preferredEndDate && (day < visitRequest.preferredDate || day > visitRequest.preferredEndDate)) {
+        return res.status(400).json({ success: false, message: 'Approval date must be within the requested date range' });
+      }
+      const start = approvedStartTime || visitRequest.preferredStartTime;
+      const end = approvedEndTime || visitRequest.preferredEndTime;
+      const time = /^([01]\d|2[0-3]):[0-5]\d$/;
+      if (!time.test(start || '') || !time.test(end || '') || end <= start ||
+          !buildIndiaDateTime(date, start) || buildIndiaDateTime(date, start) < new Date()) {
+        return res.status(400).json({ success: false, message: 'Select a valid future visit time in IST before approving' });
+      }
+    }
     if (action === 'approve') {
       const approvedDateTime = {
         date: approvedDate ? new Date(approvedDate) : visitRequest.preferredDate,
@@ -1785,6 +1807,7 @@ router.put('/gate/visit/:id/checkout', auth, permit(...GATE_ROLES), async (req, 
 
     const now = new Date();
     request.qrPass.exitTime = now;
+    request.gateActors.exit = req.user.id;
     request.qrPass.usedBy = req.user.id;
     request.checkOutTime = now;
     await request.save();
@@ -1985,6 +2008,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
           });
         }
         request.qrPass.entryTime = new Date();
+        request.gateActors.entry = req.user.id;
         request.qrPass.usedBy = req.user.id;
         request.checkInTime = new Date();
         await request.save();
@@ -2006,6 +2030,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
           });
         }
         request.qrPass.exitTime = new Date();
+        request.gateActors.exit = req.user.id;
         request.qrPass.usedBy = req.user.id;
         request.checkOutTime = new Date();
         await request.save();
@@ -2038,6 +2063,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         }
 
         request.qrPass.childOutTime = now;
+        request.gateActors.exit = req.user.id;
         request.qrPass.exitTime = now;
         request.qrPass.isUsed = true;
         request.qrPass.usedAt = now;
@@ -2062,6 +2088,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         }
 
         request.qrPass.childReturnTime = now;
+        request.gateActors.childReturn = req.user.id;
         if (request.qrPass.expectedDropAt && now > request.qrPass.expectedDropAt) {
           request.qrPass.childReturnLateByMinutes = Math.ceil((now.getTime() - request.qrPass.expectedDropAt.getTime()) / (60 * 1000));
           request.qrPass.lateReturnNotedAt = now;
@@ -2082,6 +2109,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         }
 
         request.qrPass.entryTime = now;
+        request.gateActors.entry = req.user.id;
         request.qrPass.usedBy = req.user.id;
       }
 

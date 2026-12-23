@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import mongoosePaginate from 'mongoose-paginate-v2';
 
 const StudentSchema = new mongoose.Schema({
+  profilePhoto: { type: String, select: false },
   // Basic Information
   admissionNo: {
     type: String,

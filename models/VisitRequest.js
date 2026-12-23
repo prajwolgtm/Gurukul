@@ -19,6 +19,12 @@ const VisitRequestSchema = withTimestamps(new mongoose.Schema({
   // Student they want to visit (if applicable)
   onBehalfOfParent: { type: Boolean, default: false },
   parentContact: { name: String, phone: String, email: String },
+  meetingTargets: [{ type: String, enum: ['veda_office', 'student', 'class_teacher', 'principal_office'] }],
+  visitReason: { type: String, enum: ['regular', 'medical_emergency', 'academic_discussion', 'other'] },
+  preferredEndDate: Date,
+  wantsShortOuting: { type: Boolean, default: false },
+  vehicleDetails: { type: String, maxlength: 200 },
+  gateActors: { entry: { type: oid, ref: 'User' }, exit: { type: oid, ref: 'User' } },
 
   student: {
     type: oid,
@@ -47,13 +53,11 @@ const VisitRequestSchema = withTimestamps(new mongoose.Schema({
   },
   
   preferredStartTime: {
-    type: String,
-    required: [true, 'Preferred start time is required']
+    type: String
   },
   
   preferredEndTime: {
-    type: String,
-    required: [true, 'Preferred end time is required']
+    type: String
   
   },
   
@@ -277,7 +281,6 @@ VisitRequestSchema.index({ preferredDate: 1, status: 1 });
 VisitRequestSchema.index({ status: 1, createdAt: -1 });
 VisitRequestSchema.index({ reviewedBy: 1 });
 VisitRequestSchema.index({ personToMeet: 1, status: 1 });
-VisitRequestSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 // Virtual for checking if visit is today
 VisitRequestSchema.virtual('isToday').get(function() {
@@ -300,13 +303,11 @@ VisitRequestSchema.virtual('isInProgress').get(function() {
 // Pre-save middleware
 VisitRequestSchema.pre('save', function(next) {
   // Set expiry date (requests expire after 5 days if not reviewed)
-  if (this.isNew && !this.expiresAt) {
-    this.expiresAt = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000);
-  }
   
   // Set review date when status changes
   if (this.isModified('status') && this.status !== 'pending') {
     this.reviewDate = new Date();
+    this.expiresAt = undefined;
   }
   
   // Calculate actual duration on checkout

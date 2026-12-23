@@ -67,8 +67,9 @@ function table(doc, columns, rows, startY, nextPage, bottom = doc.page.height - 
     const height = Math.max(30, ...values.map((value, i) => doc.heightOfString(String(value ?? '-'), { width: columns[i].width - 14, lineGap: 2 }) + 16));
     let x = 40;
     values.forEach((value, i) => {
-      doc.rect(x, y, columns[i].width, height).fillAndStroke(isHeader ? '#e9f1ee' : '#ffffff', '#cbd5d1');
-      text(doc, value, x + 7, y + 8, columns[i].width - 14, 9, isHeader, columns[i].align || 'left');
+      const failed = !isHeader && value === 'Fail';
+      doc.rect(x, y, columns[i].width, height).fillAndStroke(isHeader ? '#e9f1ee' : failed ? '#fee2e2' : '#ffffff', '#cbd5d1');
+      text(doc, value, x + 7, y + 8, columns[i].width - 14, 9, isHeader || failed, columns[i].align || 'left', failed ? '#991b1b' : ink);
       x += columns[i].width;
     });
     y += height;
@@ -118,7 +119,8 @@ function studentCard(doc, student, exam, entry) {
   text(doc, 'OVERALL RESULT', 40 + w * 2 / 3, y, w / 3, 8, true, 'left', muted);
   text(doc, report.complete ? `${format(report.total)} / ${format(report.maximum)}` : 'Pending', 40, y + 16, w / 3, 16, true);
   text(doc, report.percentage === null ? '-' : `${report.percentage.toFixed(2)}%`, 40 + w / 3, y + 16, w / 3, 16, true);
-  text(doc, report.status, 40 + w * 2 / 3, y + 16, w / 3, 16, true);
+  if (report.status === 'Fail') doc.rect(40 + w * 2 / 3 - 4, y + 12, w / 3, 27).fill('#fee2e2');
+  text(doc, report.status, 40 + w * 2 / 3, y + 16, w / 3, 16, true, 'left', report.status === 'Fail' ? '#991b1b' : ink);
   y += 48;
   text(doc, '- = no separate component recorded. AB = absent. Pending = incomplete marks.', 40, y, w, 8, false, 'left', muted);
   y = doc.y + 8;

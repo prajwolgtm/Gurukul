@@ -8,6 +8,9 @@ import DailyAttendance from '../models/DailyAttendance.js';
 import AttendanceSession from '../models/AttendanceSession.js';
 import ExamMarks from '../models/ExamMarks.js';
 import ClassAttendance from '../models/ClassAttendance.js';
+import LeaveRequest from '../models/LeaveRequest.js';
+import VisitRequest from '../models/VisitRequest.js';
+import { writeStudentProfiles } from '../utils/studentProfilePdf.js';
 
 const router = express.Router();
 
@@ -73,6 +76,8 @@ const formatStudentInfo = (student) => ({
   admissionNo: student.admissionNo,
   fullName: student.fullName,
   dateOfBirth: student.dateOfBirth,
+  profilePhoto: student.profilePhoto,
+  latestHealth: student.latestHealth,
   age: student.age,
   gender: student.gender,
   bloodGroup: student.bloodGroup,
@@ -270,6 +275,65 @@ const buildWalletSummary = (student) => {
   };
 };
 
+const EXPORT_ROLES = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR];
+
+router.put('/:studentId/photo', auth, permit(...EXPORT_ROLES), async (req, res) => {
+  const photo = req.body.photo;
+  if (photo !== null && (typeof photo !== 'string' || photo.length > 400000 ||
+      !/^data:image\/(jpeg|png);base64,[A-Za-z0-9+/]+={0,2}$/.test(photo))) {
+    return res.status(400).json({ success: false, message: 'Choose a JPEG or PNG photo under 300 KB' });
+  }
+  try {
+    const result = await Student.updateOne({ _id: req.params.studentId }, { $set: { profilePhoto: photo } });
+    if (!result.matchedCount) return res.status(404).json({ success: false, message: 'Student not found' });
+    res.json({ success: true });
+  } catch { res.status(400).json({ success: false, message: 'Unable to save photo' }); }
+});
+
+async function loadProfileDocument(student) {
+    const studentId = String(student._id);
+    const [attendanceRecords, sessions, examMarks, classAttendance, leaves, visits] = await Promise.all([
+      DailyAttendance.find({ student: studentId }).sort({ attendanceDate: -1 }).limit(30).lean(),
+      AttendanceSession.getInOrder(),
+      ExamMarks.find({ student: studentId }).populate('exam', 'name examDate examType status academicYear').sort({ updatedAt: -1 }).limit(10).lean(),
+      ClassAttendance.find({ 'attendance.student': studentId, isDeleted: false }).sort({ sessionDate: -1 }).limit(30).populate('subjectClass', 'className subject').populate('conductedBy', 'fullName').lean(),
+      LeaveRequest.find({ student: studentId }).select('requestId leaveType startDate endDate status reason').sort({ createdAt: -1 }).lean(),
+      VisitRequest.find({ student: studentId }).select('requestId visitType preferredDate approvedDate approvedStartTime approvedEndTime status purpose').sort({ createdAt: -1 }).lean()
+    ]);
+    return {
+      student: formatStudentInfo(student), attendance: buildAttendanceSummary(attendanceRecords, sessions),
+      exams: buildExamSummary(examMarks), wallet: buildWalletSummary(student),
+      notes: sanitizeNotes(student.notes || []), healthRecords: student.healthRecords || [],
+      classAttendance: classAttendance.map(session => ({ date: session.sessionDate, className: session.subjectClass?.className,
+        subject: session.subjectClass?.subject, status: session.attendance.find(a => String(a.student) === studentId)?.status,
+        sessionStatus: session.sessionStatus, teacherNotes: session.sessionNotes?.teacherNotes, conductedBy: session.conductedBy?.fullName })),
+      leaves, visits
+    };
+}
+
+router.get('/export/pdf', auth, permit(...EXPORT_ROLES), async (req, res) => {
+  try {
+    const query = Student.find({}).select('+profilePhoto').populate('department', 'name code')
+      .populate('subDepartments', 'name code').populate('batches', 'name code academicYear').sort({ admissionNo: 1 });
+    await writeStudentProfiles(res, query.cursor(), loadProfileDocument, 'all-student-profiles.pdf');
+  } catch (error) {
+    if (!res.headersSent) res.status(500).json({ success: false, message: 'Unable to export profiles' });
+    else res.destroy(error);
+  }
+});
+
+router.get('/:studentId/pdf', auth, permit(...EXPORT_ROLES), async (req, res) => {
+  try {
+    const student = await Student.findById(req.params.studentId).select('+profilePhoto').populate('department', 'name code')
+      .populate('subDepartments', 'name code').populate('batches', 'name code academicYear');
+    if (!student) return res.status(404).json({ success: false, message: 'Student not found' });
+    await writeStudentProfiles(res, [student], loadProfileDocument, 'student-profile.pdf');
+  } catch (error) {
+    if (!res.headersSent) res.status(500).json({ success: false, message: 'Unable to export profile' });
+    else res.destroy(error);
+  }
+});
+
 // GET /api/student-profile/:studentId
 router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), async (req, res) => {
   try {
@@ -332,6 +396,7 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), async (req, res) =>
 
     // Now fetch the full student data with all relationships
     const student = await Student.findById(studentId)
+      .select('+profilePhoto')
       .populate('department', 'name code')
       .populate('subDepartments', 'name code')
       .populate('batches', 'name code academicYear');

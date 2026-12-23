@@ -23,6 +23,7 @@ const LeaveRequestSchema = withTimestamps(new mongoose.Schema({
     required: [true, 'Requesting parent is required']
   },
   onBehalfOfParent: { type: Boolean, default: false },
+  gateActors: { entry: { type: oid, ref: 'User' }, exit: { type: oid, ref: 'User' }, childReturn: { type: oid, ref: 'User' } },
   parentContact: { name: String, phone: String, email: String },
   
   // Leave Details
@@ -240,7 +241,6 @@ LeaveRequestSchema.index({ requestedBy: 1, status: 1 });
 LeaveRequestSchema.index({ startDate: 1, endDate: 1 });
 LeaveRequestSchema.index({ status: 1, createdAt: -1 });
 LeaveRequestSchema.index({ reviewedBy: 1 });
-LeaveRequestSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 // Virtual for calculating leave duration
 LeaveRequestSchema.virtual('duration').get(function() {
@@ -277,12 +277,10 @@ LeaveRequestSchema.pre('save', function(next) {
   }
   
   // Set expiry date (requests expire after 7 days if not reviewed)
-  if (this.isNew && !this.expiresAt) {
-    this.expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-  }
   
   // Set review date when status changes
   if (this.isModified('status') && this.status !== 'pending') {
+    this.expiresAt = undefined;
     this.reviewDate = new Date();
   }
   

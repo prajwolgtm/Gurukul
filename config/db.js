@@ -22,6 +22,18 @@ export const connectDB = async (retries = 5) => {
         socketTimeoutMS: 45000,
         family: 4,
       });
+      // Request histories are permanent audit records, including pending and rejected requests.
+      for (const collectionName of ['leaverequests', 'visitrequests']) {
+        const collection = conn.connection.db.collection(collectionName);
+        try {
+          const indexes = await collection.indexes();
+          for (const index of indexes) {
+            if (index.key.expiresAt === 1 && index.expireAfterSeconds !== undefined) await collection.dropIndex(index.name);
+          }
+        } catch (error) {
+          if (![26, 27].includes(error.code)) throw error;
+        }
+      }
       
       console.log('🗄️  MongoDB connected successfully!');
       console.log(`   Host: ${conn.connection.host}`);

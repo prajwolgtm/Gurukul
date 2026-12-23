@@ -144,6 +144,7 @@ router.get('/', auth, async (req, res) => {
         },
         {
           $project: {
+            profilePhoto: 0,
             admissionNoParts: 0,
             admissionNoYear: 0,
             admissionNoNumber: 0,

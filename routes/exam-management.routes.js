@@ -1,6 +1,8 @@
 import express from 'express';
 import Exam from '../models/Exam.js';
 import Subject from '../models/Subject.js';
+import TeacherAssignment from '../models/TeacherAssignment.js';
+import SubjectClass from '../models/SubjectClass.js';
 import Student from '../models/Student.js';
 import ExamResult from '../models/ExamResult.js';
 import ExamMarks from '../models/ExamMarks.js';
@@ -258,6 +260,19 @@ router.delete('/subjects/:id', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLE
       });
     }
 
+    if (req.query.permanent === 'true') {
+      if (subject.isActive) return res.status(409).json({ success: false, message: 'Archive the subject first' });
+      const references = await Promise.all([
+        Exam.exists({ 'subjects.subject': subject._id }),
+        ExamMarks.exists({ 'subjectMarks.subject': subject._id }),
+        ExamResult.exists({ 'subjectMarks.subject': subject._id }),
+        TeacherAssignment.exists({ subject: subject._id }),
+        SubjectClass.exists({ subject: subject.name })
+      ]);
+      if (subject.classes?.length || references.some(Boolean)) return res.status(409).json({ success: false, message: 'Subject is linked to academic history and cannot be permanently deleted' });
+      await Subject.deleteOne({ _id: subject._id, isActive: false });
+      return res.json({ success: true, message: 'Archived subject permanently deleted' });
+    }
     // Soft delete preserves historical exam, marks, and result references.
     subject.isActive = false;
     await subject.save();
