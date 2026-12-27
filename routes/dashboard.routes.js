@@ -61,76 +61,18 @@ router.get('/summary', auth, async (req, res) => {
       draft: exams.filter(e => e.status === 'draft').length
     };
 
-    // Student Statistics - Get active and graduated separately
-    // Match the exact same query pattern used in /api/students route
-    // The students route uses: { isActive: true, status: 'active' } when status='active' is passed
-    
-    // Use the EXACT same query as /api/students?status=active
-    // Base query: { isActive: true }
-    // Then adds: { status: 'active' }
-    const activeStudentsQuery = { 
-      isActive: true,
-      status: 'active'
-    };
-    let activeStudents = await Student.countDocuments(activeStudentsQuery);
-    
-    // Count graduated students
-    const graduatedStudents = await Student.countDocuments({ 
-      status: 'graduated' 
-    });
-    
-    // Debug logging to understand the data
-    const totalAllStudents = await Student.countDocuments({});
-    const totalIsActive = await Student.countDocuments({ isActive: true });
-    const totalStatusActive = await Student.countDocuments({ status: 'active' });
-    const totalIsActiveAndStatusActive = await Student.countDocuments({ 
-      isActive: true, 
-      status: 'active' 
-    });
-    
-    console.log('📊 Dashboard Student Stats Debug:', {
-      'activeStudents (isActive: true, status: "active")': activeStudents,
-      'graduatedStudents (status: "graduated")': graduatedStudents,
-      'totalAllStudents (no filter)': totalAllStudents,
-      'totalIsActive (isActive: true only)': totalIsActive,
-      'totalStatusActive (status: "active" only)': totalStatusActive,
-      'totalIsActiveAndStatusActive (both)': totalIsActiveAndStatusActive
-    });
-    
-    // Fallback: If exact query returns 0, but we have students with status: 'active',
-    // use that count (matching what students page might show)
-    if (activeStudents === 0) {
-      if (totalStatusActive > 0) {
-        console.log('⚠️ Using status: "active" count as fallback:', totalStatusActive);
-        activeStudents = totalStatusActive;
-      } else if (totalIsActive > 0) {
-        console.log('⚠️ Using isActive: true count as fallback:', totalIsActive);
-        activeStudents = totalIsActive;
-      }
-    }
-    
-    const totalStudents = activeStudents + graduatedStudents;
-    
-    console.log('📊 Final student counts:', {
-      active: activeStudents,
-      graduated: graduatedStudents,
-      total: totalStudents
-    });
-    
-    // Base query for other student queries (exclude leftout by default)
-    const studentQuery = { 
-      isActive: true,
-      status: { $ne: 'leftout' }
-    };
-    
-    // Get students by department
-    const studentsByDept = await Student.aggregate([
-      { $match: studentQuery },
-      { $group: { _id: '$department', count: { $sum: 1 } } },
-      { $lookup: { from: 'departments', localField: '_id', foreignField: '_id', as: 'deptInfo' } },
-      { $unwind: { path: '$deptInfo', preserveNullAndEmptyArrays: true } },
-      { $project: { department: '$deptInfo.name', count: 1 } }
+    const [studentsByDept, graduatedStudents] = await Promise.all([
+      Student.aggregate([
+        { $match: { isActive: true, status: 'active' } },
+        { $group: { _id: { $ifNull: ['$department', null] }, count: { $sum: 1 } } },
+        { $lookup: { from: 'departments', localField: '_id', foreignField: '_id', as: 'deptInfo' } },
+        { $unwind: { path: '$deptInfo', preserveNullAndEmptyArrays: true } },
+        { $project: { department: '$deptInfo.name', count: 1 } }
+      ]),
+      Student.countDocuments({ status: 'graduated' })
     ]);
+    const activeStudents = studentsByDept.reduce((total, row) => total + row.count, 0);
+    const totalStudents = activeStudents + graduatedStudents;
 
     // Class Statistics (filtered by academic year)
     const classQuery = {
