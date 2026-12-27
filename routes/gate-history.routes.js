@@ -40,7 +40,7 @@ router.get('/', auth, permit(...roles), async (req, res) => {
     const query = { $and: filters };
     const load = Model => Model.find(query).select('-qrPass.qrCode -qrPass.qrData -qrPass.passToken -qrPass.childExitPass -qrPass.childReturnPass')
       .populate('student','fullName admissionNo').populate('requestedBy reviewedBy gateActors.entry gateActors.exit','fullName role')
-      .populate(Model === LeaveRequest ? 'gateActors.childReturn qrPass.childExitApprovedBy' : 'requestedBy', 'fullName role')
+      .populate('gateActors.childReturn qrPass.childExitApprovedBy', 'fullName role')
       .sort({ createdAt: -1 }).lean();
     const [leaves, visits] = await Promise.all([load(LeaveRequest), load(VisitRequest)]);
     const records = [...leaves.map(r => ({ ...r, type: 'leave' })), ...visits.map(r => ({ ...r, type: 'visit' }))].map(r => ({
@@ -48,7 +48,7 @@ router.get('/', auth, permit(...roles), async (req, res) => {
       reviewedBy: r.reviewedBy, requestedAt: r.createdAt, reviewedAt: r.reviewDate, status: r.status,
       purpose: r.reason || r.purpose, meetingTargets: r.meetingTargets, visitors: r.visitors, vehicleDetails: r.vehicleDetails,
       visitReason: r.visitReason, numberOfVisitors: r.numberOfVisitors,
-      wantsShortOuting: r.wantsShortOuting, preferredDate: r.preferredDate || r.startDate, preferredEndDate: r.preferredEndDate || r.endDate,
+      wantsShortOuting: r.wantsShortOuting, preferredDate: r.preferredDate || r.startDate, preferredEndDate: r.type === 'leave' ? r.endDate : undefined,
       approvedDate: r.approvedDate, approvedStartTime: r.approvedStartTime, approvedEndTime: r.approvedEndTime,
       reviewComments: r.reviewComments, gateActors: r.gateActors, childExitApprovedBy: r.qrPass?.childExitApprovedBy,
       entryTime: r.qrPass?.entryTime, exitTime: r.qrPass?.exitTime, childOutTime: r.qrPass?.childOutTime,

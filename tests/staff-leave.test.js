@@ -103,12 +103,24 @@ test('staff can request for parents without bypassing scope, approval or parent 
     assert.equal((await call('Admin', `/visit/${pendingVisit}/review`, { action: 'approve' }, admin, 'PUT')).status, 400);
     assert.equal((await call('Admin', `/visit/${pendingVisit}/review`, { action: 'approve', approvedStartTime: '12:00', approvedEndTime: '13:00' }, admin, 'PUT')).status, 200);
     const detailed = { ...visit, meetingTargets: ['veda_office','student'], visitReason: 'regular',
-      preferredEndDate: '2099-01-03', visitors: [{name:'Parent One'}, {name:'Parent Two'}], wantsShortOuting: true, vehicleDetails: 'TEST 123' };
+      visitors: [{name:'Parent One'}, {name:'Parent Two'}], wantsShortOuting: true, vehicleDetails: 'TEST 123' };
     assert.equal((await call('Coordinator','/visit/on-behalf',{...detailed,visitors:[]},coordinator)).status,400);
     const detailedResult = await call('Coordinator','/visit/on-behalf',detailed,coordinator);
     assert.equal(detailedResult.status,201,JSON.stringify(detailedResult.body));
     const detailedId = detailedResult.body.visitRequest._id;
+    const detailedApproval = await call('Coordinator', `/visit/${detailedId}/review`, { action: 'approve', comments: 'Approved with outing pass required' }, coordinator, 'PUT');
+    assert.equal(detailedApproval.status, 200, JSON.stringify(detailedApproval.body));
     await VisitRequest.updateOne({_id:detailedId}, {$set:{'qrPass.entryTime':new Date(),'gateActors.entry':admin}});
+    const outingApproval = await call('Coordinator', `/gate/visit/${detailedId}/approve-child-exit`, {
+      expectedDropDate: '2099-01-01', expectedDropTime: '12:00', notes: 'Return before lunch'
+    }, coordinator, 'PUT');
+    assert.equal(outingApproval.status, 200, JSON.stringify(outingApproval.body));
+    const outing = await VisitRequest.findById(detailedId);
+    assert.equal(outing.reviewComments, 'Approved with outing pass required');
+    assert.ok(outing.qrPass.childExitPass.qrData);
+    assert.ok(outing.qrPass.childReturnPass.qrData);
+    assert.equal((await call('Security', '/verify-qr', { qrData: outing.qrPass.childExitPass.qrData, action: 'entry' })).status, 200);
+    assert.equal((await call('Security', '/verify-qr', { qrData: outing.qrPass.childReturnPass.qrData, action: 'entry' })).status, 200);
     const history = await call('Security','/gate/history?period=day');
     assert.equal(history.status,200,JSON.stringify(history.body));
     const recorded = history.body.data.find(r=>r.id===detailedId);

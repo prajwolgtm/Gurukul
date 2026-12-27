@@ -33,6 +33,49 @@ const getVisitGateWindow = (request) => {
   return { startsAt, endsAt, lastEntryAt };
 };
 
+const getVisitGateStatus = (request) => {
+  if (!request?.qrPass?.entryTime) return 'awaiting_visit_entry';
+  if (request.wantsShortOuting) {
+    if (!request.qrPass.childExitApprovedAt) return 'visitor_inside_waiting_child_exit_approval';
+    if (!request.qrPass.childOutTime) return 'child_exit_approved_waiting_scan';
+    if (!request.qrPass.childReturnTime) return 'student_out_on_visit';
+  }
+  if (!request.qrPass.exitTime) return 'visitor_inside';
+  return 'completed';
+};
+
+const getVisitQrPassResponse = (request) => {
+  const qrPass = request?.qrPass;
+  if (!qrPass) return null;
+  return {
+    qrCode: qrPass.qrCode,
+    qrData: qrPass.qrData,
+    validUntil: qrPass.validUntil,
+    entryTime: qrPass.entryTime,
+    exitTime: qrPass.exitTime,
+    isUsed: qrPass.isUsed,
+    childExitApprovedAt: qrPass.childExitApprovedAt,
+    expectedDropAt: qrPass.expectedDropAt,
+    childExitNotes: qrPass.childExitNotes,
+    childOutTime: qrPass.childOutTime,
+    childReturnTime: qrPass.childReturnTime,
+    childReturnLateByMinutes: qrPass.childReturnLateByMinutes || 0,
+    gateStatus: getVisitGateStatus(request),
+    childExitPass: qrPass.childExitPass?.qrData ? {
+      qrCode: qrPass.childExitPass.qrCode,
+      qrData: qrPass.childExitPass.qrData,
+      validUntil: qrPass.childExitPass.validUntil,
+      usedAt: qrPass.childExitPass.usedAt
+    } : null,
+    childReturnPass: qrPass.childReturnPass?.qrData ? {
+      qrCode: qrPass.childReturnPass.qrCode,
+      qrData: qrPass.childReturnPass.qrData,
+      validUntil: qrPass.childReturnPass.validUntil,
+      usedAt: qrPass.childReturnPass.usedAt
+    } : null
+  };
+};
+
 const getLeaveGateStatus = (request) => {
   if (!request?.qrPass?.entryTime) return 'awaiting_parent_entry';
   if (!request.qrPass.childExitApprovedAt) return 'parent_inside_waiting_child_exit_approval';
@@ -1030,7 +1073,7 @@ router.get('/visit', auth, async (req, res) => {
           } : null,
           requestedBy: req.requestedBy,
           visitType: req.visitType,
-          meetingTargets: req.meetingTargets, preferredEndDate: req.preferredEndDate,
+          meetingTargets: req.meetingTargets,
           wantsShortOuting: req.wantsShortOuting, vehicleDetails: req.vehicleDetails,
           preferredDate: req.preferredDate,
           preferredStartTime: req.preferredStartTime,
@@ -1050,14 +1093,7 @@ router.get('/visit', auth, async (req, res) => {
           reviewComments: req.reviewComments,
           isToday: req.isToday,
           isOverdue: req.isOverdue,
-          qrPass: req.qrPass ? {
-            qrCode: req.qrPass.qrCode,
-            qrData: req.qrPass.qrData,
-            validUntil: req.qrPass.validUntil,
-            entryTime: req.qrPass.entryTime,
-            exitTime: req.qrPass.exitTime,
-            isUsed: req.qrPass.isUsed
-          } : null,
+          qrPass: getVisitQrPassResponse(req),
           createdAt: req.createdAt
         })),
         pagination: {
@@ -1103,7 +1139,7 @@ router.get('/visit', auth, async (req, res) => {
         } : null,
         requestedBy: req.requestedBy,
         visitType: req.visitType,
-        meetingTargets: req.meetingTargets, preferredEndDate: req.preferredEndDate,
+        meetingTargets: req.meetingTargets,
         wantsShortOuting: req.wantsShortOuting, vehicleDetails: req.vehicleDetails,
         preferredDate: req.preferredDate,
         preferredStartTime: req.preferredStartTime,
@@ -1123,14 +1159,7 @@ router.get('/visit', auth, async (req, res) => {
         reviewComments: req.reviewComments,
         isToday: req.isToday,
         isOverdue: req.isOverdue,
-        qrPass: req.qrPass ? {
-          qrCode: req.qrPass.qrCode,
-          qrData: req.qrPass.qrData,
-          validUntil: req.qrPass.validUntil,
-          entryTime: req.qrPass.entryTime,
-          exitTime: req.qrPass.exitTime,
-          isUsed: req.qrPass.isUsed
-        } : null,
+        qrPass: getVisitQrPassResponse(req),
         createdAt: req.createdAt
       })),
       pagination: {
@@ -1268,10 +1297,6 @@ router.put('/visit/:id/review', auth, async (req, res) => {
     
     if (action !== 'reject') {
       const date = approvedDate || visitRequest.preferredDate;
-      const day = new Date(date);
-      if (visitRequest.preferredEndDate && (day < visitRequest.preferredDate || day > visitRequest.preferredEndDate)) {
-        return res.status(400).json({ success: false, message: 'Approval date must be within the requested date range' });
-      }
       const start = approvedStartTime || visitRequest.preferredStartTime;
       const end = approvedEndTime || visitRequest.preferredEndTime;
       const time = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -1744,7 +1769,7 @@ router.get('/gate/inside-visitors', auth, permit(...GATE_ROLES), async (req, res
         id: request._id,
         requestId: request.requestId,
         type: 'visit',
-        gateStatus: 'visitor_inside',
+        gateStatus: getVisitGateStatus(request),
         parent: requestParentContact(request),
         student: request.student ? {
           name: request.student.fullName,
@@ -1757,6 +1782,10 @@ router.get('/gate/inside-visitors', auth, permit(...GATE_ROLES), async (req, res
         approvedEndTime: request.approvedEndTime || request.preferredEndTime,
         approvedVenue: request.approvedVenue,
         entryTime: request.qrPass.entryTime,
+        wantsShortOuting: request.wantsShortOuting,
+        childExitApprovedAt: request.qrPass.childExitApprovedAt,
+        childOutTime: request.qrPass.childOutTime,
+        childReturnTime: request.qrPass.childReturnTime,
         personToMeet: request.personToMeet ? {
           name: request.personToMeet.fullName,
           role: request.personToMeet.role
@@ -1805,6 +1834,10 @@ router.put('/gate/visit/:id/checkout', auth, permit(...GATE_ROLES), async (req, 
       });
     }
 
+    if (request.wantsShortOuting && request.qrPass.childOutTime && !request.qrPass.childReturnTime) {
+      return res.status(400).json({ success: false, message: 'Student must return before the visitor can check out' });
+    }
+
     const now = new Date();
     request.qrPass.exitTime = now;
     request.gateActors.exit = req.user.id;
@@ -1833,6 +1866,60 @@ router.put('/gate/visit/:id/checkout', auth, permit(...GATE_ROLES), async (req, 
       message: 'Error checking out visitor',
       error: error.message
     });
+  }
+});
+
+// @route   PUT /api/requests/gate/visit/:id/approve-child-exit
+// @desc    Approve a separate child exit and return pass for a short visit outing
+// @access  Private (Admin, Principal, Coordinator)
+router.put('/gate/visit/:id/approve-child-exit', auth, permit(...CHILD_EXIT_APPROVERS), async (req, res) => {
+  try {
+    const { expectedDropDate, expectedDropTime, notes } = req.body;
+    const request = await VisitRequest.findById(req.params.id)
+      .populate('student', 'fullName admissionNo')
+      .populate('requestedBy', 'fullName email phone');
+
+    if (!request) return res.status(404).json({ success: false, message: 'Visit request not found' });
+    if (request.status !== 'approved') return res.status(400).json({ success: false, message: 'Visit request is not approved' });
+    if (!request.wantsShortOuting) return res.status(400).json({ success: false, message: 'This visit does not include a student outing request' });
+    if (!request.qrPass?.entryTime) return res.status(400).json({ success: false, message: 'Visitor must enter the gate before child exit can be approved' });
+    if (request.qrPass?.childOutTime) return res.status(400).json({ success: false, message: 'Student has already left for this visit outing' });
+
+    const expectedDropAt = expectedDropDate && expectedDropTime
+      ? buildIndiaDateTime(expectedDropDate, expectedDropTime)
+      : null;
+    if (!expectedDropAt || expectedDropAt <= new Date()) {
+      return res.status(400).json({ success: false, message: 'Choose a future return date and time' });
+    }
+
+    request.qrPass.expectedDropAt = expectedDropAt;
+    const { generateQRPass } = await import('../utils/qrCodeGenerator.js');
+    if (!request.qrPass.childExitPass?.qrData) {
+      request.qrPass.childExitPass = await generateQRPass(request, 'visit', { phase: 'child_exit' });
+    }
+    if (!request.qrPass.childReturnPass?.qrData) {
+      request.qrPass.childReturnPass = await generateQRPass(request, 'visit', { phase: 'child_return' });
+    }
+
+    request.qrPass.childExitApprovedAt = request.qrPass.childExitApprovedAt || new Date();
+    request.qrPass.childExitApprovedBy = request.qrPass.childExitApprovedBy || req.user.id;
+    request.qrPass.childExitNotes = String(notes || request.qrPass.childExitNotes || '').trim().slice(0, 300);
+    await request.save();
+
+    res.json({
+      success: true,
+      message: 'Student outing approved. Separate child exit and return passes are now available.',
+      request: {
+        requestId: request.requestId,
+        gateStatus: getVisitGateStatus(request),
+        qrPass: getVisitQrPassResponse(request),
+        parent: requestParentContact(request),
+        student: request.student ? { name: request.student.fullName, admissionNo: request.student.admissionNo } : null
+      }
+    });
+  } catch (error) {
+    console.error('Error approving visit child exit:', error);
+    res.status(500).json({ success: false, message: 'Error approving student outing', error: error.message });
   }
 });
 
@@ -1962,7 +2049,12 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         .populate('student', 'fullName admissionNo')
         .populate('requestedBy', 'fullName email phone');
     } else if (type === 'visit') {
-      request = await VisitRequest.findOne({ requestId, 'qrPass.passToken': token })
+      const tokenQuery = phase === 'child_exit'
+        ? { requestId, 'qrPass.childExitPass.passToken': token }
+        : phase === 'child_return'
+          ? { requestId, 'qrPass.childReturnPass.passToken': token }
+          : { requestId, 'qrPass.passToken': token };
+      request = await VisitRequest.findOne(tokenQuery)
         .populate('student', 'fullName admissionNo')
         .populate('requestedBy', 'fullName email phone')
         .populate('personToMeet', 'fullName role');
@@ -1978,8 +2070,43 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
 
     // Handle entry/exit for visit requests
     if (type === 'visit') {
-      if (action === 'entry') {
-        const now = new Date();
+      const now = new Date();
+      if (phase === 'child_exit') {
+        if (!request.wantsShortOuting) {
+          return res.status(400).json({ success: false, message: 'This visit has no approved student outing', valid: true });
+        }
+        if (!request.qrPass.entryTime) {
+          return res.status(400).json({ success: false, message: 'Visitor must enter before the student can go out', valid: true });
+        }
+        if (!request.qrPass.childExitApprovedAt) {
+          return res.status(400).json({ success: false, message: 'Student outing has not been approved yet', valid: true });
+        }
+        if (request.qrPass.childOutTime) {
+          return res.status(400).json({ success: false, message: 'Student has already left for this outing', valid: true, usedAt: request.qrPass.childOutTime });
+        }
+        request.qrPass.childOutTime = now;
+        request.gateActors.exit = req.user.id;
+        request.qrPass.childExitPass.usedAt = now;
+        request.qrPass.childExitPass.usedBy = req.user.id;
+      } else if (phase === 'child_return') {
+        if (!request.qrPass.childOutTime) {
+          return res.status(400).json({ success: false, message: 'Student has not left for this outing yet', valid: true });
+        }
+        if (request.qrPass.childReturnTime) {
+          return res.status(400).json({ success: false, message: 'Student has already returned to Gurukul', valid: true, usedAt: request.qrPass.childReturnTime });
+        }
+        request.qrPass.childReturnTime = now;
+        request.gateActors.childReturn = req.user.id;
+        if (request.qrPass.expectedDropAt && now > request.qrPass.expectedDropAt) {
+          request.qrPass.childReturnLateByMinutes = Math.ceil((now.getTime() - request.qrPass.expectedDropAt.getTime()) / (60 * 1000));
+          request.qrPass.lateReturnNotedAt = now;
+        } else {
+          request.qrPass.childReturnLateByMinutes = 0;
+          request.qrPass.lateReturnNotedAt = null;
+        }
+        request.qrPass.childReturnPass.usedAt = now;
+        request.qrPass.childReturnPass.usedBy = req.user.id;
+      } else if (action === 'entry') {
         const { startsAt, lastEntryAt } = getVisitGateWindow(request);
         if (startsAt && now < startsAt) {
           return res.status(400).json({
@@ -2007,11 +2134,10 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
             alreadyEntered: true
           });
         }
-        request.qrPass.entryTime = new Date();
+        request.qrPass.entryTime = now;
         request.gateActors.entry = req.user.id;
         request.qrPass.usedBy = req.user.id;
-        request.checkInTime = new Date();
-        await request.save();
+        request.checkInTime = now;
       } else if (action === 'exit') {
         if (!request.qrPass.entryTime) {
           return res.status(400).json({
@@ -2029,12 +2155,17 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
             alreadyExited: true
           });
         }
-        request.qrPass.exitTime = new Date();
+        if (request.wantsShortOuting && request.qrPass.childOutTime && !request.qrPass.childReturnTime) {
+          return res.status(400).json({ success: false, message: 'Student must return before the visitor can check out', valid: true });
+        }
+        request.qrPass.exitTime = now;
         request.gateActors.exit = req.user.id;
         request.qrPass.usedBy = req.user.id;
-        request.checkOutTime = new Date();
-        await request.save();
+        request.checkOutTime = now;
+      } else {
+        return res.status(400).json({ success: false, message: 'Choose entry or exit', valid: true });
       }
+      await request.save();
     } else if (type === 'leave') {
       const now = new Date();
 
@@ -2120,8 +2251,12 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
     const response = {
       success: true,
       valid: true,
-      message: type === 'visit' 
-        ? (action === 'entry' ? 'Entry recorded successfully' : 'Exit recorded successfully')
+      message: type === 'visit'
+        ? phase === 'child_exit'
+          ? 'Student exit recorded. Show the separate return pass when the student comes back.'
+          : phase === 'child_return'
+            ? 'Student return recorded successfully.'
+            : (action === 'entry' ? 'Entry recorded successfully' : 'Exit recorded successfully')
         : phase === 'child_exit'
           ? 'Child exit recorded. Student is now on leave.'
           : phase === 'child_return'
@@ -2131,7 +2266,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         requestId: request.requestId,
         type,
         phase,
-        gateStatus: type === 'leave' ? getLeaveGateStatus(request) : undefined,
+        gateStatus: type === 'leave' ? getLeaveGateStatus(request) : getVisitGateStatus(request),
         status: request.status,
         student: request.student ? {
           name: request.student.fullName,
@@ -2150,6 +2285,12 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         approvedVenue: request.approvedVenue,
         entryTime: request.qrPass.entryTime,
         exitTime: request.qrPass.exitTime,
+        wantsShortOuting: request.wantsShortOuting,
+        childExitApprovedAt: request.qrPass.childExitApprovedAt,
+        expectedDropAt: request.qrPass.expectedDropAt,
+        childOutTime: request.qrPass.childOutTime,
+        childReturnTime: request.qrPass.childReturnTime,
+        childReturnLateByMinutes: request.qrPass.childReturnLateByMinutes || 0,
         gateWindow: getVisitGateWindow(request),
         personToMeet: request.personToMeet ? {
           name: request.personToMeet.fullName,
@@ -2250,13 +2391,7 @@ router.get('/verify-qr/:requestId', auth, permit(...GATE_ROLES), async (req, res
           admissionNo: request.student.admissionNo
         } : null,
         parent: requestParentContact(request),
-        qrPass: requestType === 'leave' ? getLeaveQrPassResponse(request.qrPass) : {
-          validUntil: request.qrPass.validUntil,
-          isUsed: request.qrPass.isUsed,
-          usedAt: request.qrPass.usedAt,
-          entryTime: request.qrPass.entryTime,
-          exitTime: request.qrPass.exitTime
-        }
+        qrPass: requestType === 'leave' ? getLeaveQrPassResponse(request.qrPass) : getVisitQrPassResponse(request)
       },
       details: requestType === 'visit' ? {
         visitType: request.visitType,

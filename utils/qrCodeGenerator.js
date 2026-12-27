@@ -28,6 +28,10 @@ export async function generateQRPass(requestData, requestType, options = {}) {
       const endTime = requestData.approvedEndTime || requestData.preferredEndTime;
       const endsAt = buildIndiaDateTime(approvedDate, endTime);
       validUntil = endsAt ? new Date(endsAt.getTime() + 60 * 60 * 1000) : new Date(approvedDate);
+      if (options.phase?.startsWith('child_') && requestData.qrPass?.expectedDropAt) {
+        const outingValidUntil = new Date(new Date(requestData.qrPass.expectedDropAt).getTime() + 60 * 60 * 1000);
+        if (outingValidUntil > validUntil) validUntil = outingValidUntil;
+      }
     }
     
     // Create QR data payload

@@ -21,10 +21,9 @@ const VisitRequestSchema = withTimestamps(new mongoose.Schema({
   parentContact: { name: String, phone: String, email: String },
   meetingTargets: [{ type: String, enum: ['veda_office', 'student', 'class_teacher', 'principal_office'] }],
   visitReason: { type: String, enum: ['regular', 'medical_emergency', 'academic_discussion', 'other'] },
-  preferredEndDate: Date,
   wantsShortOuting: { type: Boolean, default: false },
   vehicleDetails: { type: String, maxlength: 200 },
-  gateActors: { entry: { type: oid, ref: 'User' }, exit: { type: oid, ref: 'User' } },
+  gateActors: { entry: { type: oid, ref: 'User' }, exit: { type: oid, ref: 'User' }, childReturn: { type: oid, ref: 'User' } },
 
   student: {
     type: oid,
@@ -266,6 +265,32 @@ const VisitRequestSchema = withTimestamps(new mongoose.Schema({
     entryTime: {
       type: Date,
       default: null
+    },
+    childExitApprovedAt: { type: Date, default: null },
+    childExitApprovedBy: { type: oid, ref: 'User', default: null },
+    expectedDropAt: { type: Date, default: null },
+    childExitNotes: { type: String, trim: true, default: '' },
+    childOutTime: { type: Date, default: null },
+    childReturnTime: { type: Date, default: null },
+    childReturnLateByMinutes: { type: Number, default: 0 },
+    lateReturnNotedAt: { type: Date, default: null },
+    childExitPass: {
+      qrCode: { type: String, default: null },
+      qrData: { type: String, default: null },
+      passToken: { type: String, default: null },
+      generatedAt: { type: Date, default: null },
+      validUntil: { type: Date, default: null },
+      usedAt: { type: Date, default: null },
+      usedBy: { type: oid, ref: 'User', default: null }
+    },
+    childReturnPass: {
+      qrCode: { type: String, default: null },
+      qrData: { type: String, default: null },
+      passToken: { type: String, default: null },
+      generatedAt: { type: Date, default: null },
+      validUntil: { type: Date, default: null },
+      usedAt: { type: Date, default: null },
+      usedBy: { type: oid, ref: 'User', default: null }
     },
     exitTime: {
       type: Date,
