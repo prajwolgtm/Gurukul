@@ -5,13 +5,16 @@ import Student from '../models/Student.js';
 import User from '../models/User.js';
 import Department from '../models/Department.js';
 import SubDepartment from '../models/SubDepartment.js';
-import { auth } from '../middleware/auth.js';
+import { auth, officeActionAuth } from '../middleware/auth.js';
 import { permit } from '../middleware/rbac.js';
 import { ROLES } from '../utils/roles.js';
 import { getAcademicYearFromDate, getAcademicYearDates } from '../utils/academicYear.js';
 import { buildIndiaDateTime, formatIndiaDateTime } from '../utils/indiaTime.js';
 import staffLeaveRouter, { staffVisitRouter } from './staff-leave.routes.js';
-import { notifyRequest } from '../utils/notifications.js';
+import { notifyGate, notifyRequest } from '../utils/notifications.js';
+import { canReceiveNotification } from '../utils/notificationAccess.js';
+import { leaveReturnFilter, recordLeaveReturn, returnGraceMs } from '../utils/leaveReturn.js';
+import { generateQRPass, verifyQRPass } from '../utils/qrCodeGenerator.js';
 import { parentLeaveScope, requestParentContact, staffStudentScope } from '../utils/leaveAccess.js';
 import { parseVisitDetails } from '../utils/visitDetails.js';
 import gateHistoryRouter from './gate-history.routes.js';
@@ -23,6 +26,24 @@ router.use('/visit/on-behalf', staffVisitRouter);
 
 const GATE_ROLES = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR, ROLES.SECURITY, ROLES.CARETAKER];
 const CHILD_EXIT_APPROVERS = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR];
+const RETURN_APPROVERS = [...CHILD_EXIT_APPROVERS, ROLES.OFFICE_STAFF];
+
+async function recordVisitCheckout(request, actor, at) {
+  if (request.wantsShortOuting && request.qrPass.childOutTime && !request.qrPass.childReturnTime) return false;
+  const updated = await VisitRequest.updateOne({
+    _id: request._id, status: request.status, 'qrPass.entryTime': request.qrPass.entryTime,
+    'qrPass.exitTime': null, 'qrPass.childOutTime': request.qrPass.childOutTime || null
+  }, { $set: {
+    'qrPass.exitTime': at, 'gateActors.exit': actor, 'qrPass.usedBy': actor, checkOutTime: at,
+    ...(request.checkInTime && !request.actualDuration && {
+      actualDuration: Math.round((at - request.checkInTime) / 60000)
+    })
+  } });
+  if (!updated.modifiedCount) return false;
+  request.qrPass.exitTime = at;
+  await notifyGate(request, 'visit', 'gate_exited', at);
+  return true;
+}
 
 const getVisitGateWindow = (request) => {
   const visitDate = request.approvedDate || request.preferredDate;
@@ -113,6 +134,8 @@ const getLeaveQrPassResponse = (qrPass) => {
     childReturnTime: qrPass.childReturnTime,
     childReturnLateByMinutes: qrPass.childReturnLateByMinutes || 0,
     lateReturnNotedAt: qrPass.lateReturnNotedAt,
+    blockedReturnAt: qrPass.blockedReturnAt,
+    returnOverrideAt: qrPass.returnOverrideAt,
     exitTime: qrPass.exitTime,
     gateStatus: getLeaveGateStatus({ qrPass }),
     childExitPass: qrPass.childExitPass?.qrData ? {
@@ -337,7 +360,7 @@ router.get('/leave', auth, async (req, res) => {
     // Filter based on user role
     if (userRole === ROLES.PARENT) {
       Object.assign(query, await parentLeaveScope(req.user));
-    } else if (userRole === ROLES.ADMIN || userRole === ROLES.PRINCIPAL) {
+    } else if (userRole === ROLES.ADMIN || userRole === ROLES.PRINCIPAL || userRole === ROLES.OFFICE_STAFF) {
       // Can see all requests
     } else if (userRole === ROLES.COORDINATOR) {
       // Can see requests for students in their sub-departments
@@ -1751,10 +1774,8 @@ router.get('/gate/inside-visitors', auth, permit(...GATE_ROLES), async (req, res
     const visitors = await VisitRequest.find({
       status: { $in: ['approved', 'completed'] },
       'qrPass.entryTime': { $ne: null },
-      $or: [
-        { 'qrPass.exitTime': null },
-        { 'qrPass.exitTime': { $exists: false } }
-      ]
+      'qrPass.exitTime': null,
+      $nor: [{ 'qrPass.childOutTime': { $type: 'date' }, 'qrPass.childReturnTime': null }]
     })
       .populate('student', 'fullName admissionNo')
       .populate('requestedBy', 'fullName email phone')
@@ -1864,11 +1885,9 @@ router.put('/gate/visit/:id/checkout', auth, permit(...GATE_ROLES), async (req, 
     }
 
     const now = new Date();
-    request.qrPass.exitTime = now;
-    request.gateActors.exit = req.user.id;
-    request.qrPass.usedBy = req.user.id;
-    request.checkOutTime = now;
-    await request.save();
+    if (!await recordVisitCheckout(request, req.user.id, now)) {
+      return res.status(409).json({ success: false, message: 'The gate record changed. Refresh the visitor list.' });
+    }
 
     res.json({
       success: true,
@@ -1998,8 +2017,10 @@ router.put('/gate/leave/:id/approve-child-exit', auth, permit(...CHILD_EXIT_APPR
     if (!request.qrPass.childExitPass?.qrData) {
       request.qrPass.childExitPass = await generateQRPass(request, 'leave', { phase: 'child_exit' });
     }
-    if (!request.qrPass.childReturnPass?.qrData) {
-      request.qrPass.childReturnPass = await generateQRPass(request, 'leave', { phase: 'child_return' });
+    if (!request.qrPass.childReturnPass?.qrData || request.qrPass.expectedDropAt?.getTime() !== expectedDropAt.getTime()) {
+      request.qrPass.childReturnPass = await generateQRPass(request, 'leave', {
+        phase: 'child_return', validUntil: new Date(expectedDropAt.getTime() + returnGraceMs)
+      });
     }
 
     request.qrPass.childExitApprovedAt = request.qrPass.childExitApprovedAt || new Date();
@@ -2033,6 +2054,34 @@ router.put('/gate/leave/:id/approve-child-exit', auth, permit(...CHILD_EXIT_APPR
   }
 });
 
+router.put('/gate/leave/:id/reissue-return', officeActionAuth, permit(...RETURN_APPROVERS), async (req, res) => {
+  try {
+    const request = await LeaveRequest.findById(req.params.id);
+    if (!request) return res.status(404).json({ success: false, message: 'Leave request not found' });
+    const authorized = await canReceiveNotification({ kind: 'leave', action: 'gate_return_blocked', subjectId: request._id }, req.user);
+    if (!authorized) return res.status(403).json({ success: false, message: 'This student is outside your assigned scope.' });
+    const pass = request.qrPass;
+    if (request.status !== 'approved' || !pass?.blockedReturnAt || !pass.childOutTime || pass.childReturnTime) {
+      return res.status(409).json({ success: false, message: 'No blocked student return is awaiting authorization.' });
+    }
+    const now = new Date();
+    if (pass.returnOverrideAt && pass.childReturnPass.validUntil > now) {
+      return res.json({ success: true, qrPass: getLeaveQrPassResponse(pass) });
+    }
+    const replacement = await generateQRPass(request, 'leave', {
+      phase: 'child_return', validUntil: new Date(now.getTime() + 15 * 60000)
+    });
+    const updated = await LeaveRequest.findOneAndUpdate(leaveReturnFilter(request), {
+      $set: { 'qrPass.childReturnPass': replacement, 'qrPass.returnOverrideAt': now, 'qrPass.returnOverrideBy': req.user.id }
+    }, { new: true });
+    if (!updated) return res.status(409).json({ success: false, message: 'This return pass has changed. Refresh the request.' });
+    res.json({ success: true, qrPass: getLeaveQrPassResponse(updated.qrPass) });
+  } catch (error) {
+    console.error('Error issuing replacement return pass:', error);
+    res.status(500).json({ success: false, message: 'Unable to issue a replacement return pass.' });
+  }
+});
+
 // @route   POST /api/requests/verify-qr
 // @desc    Verify QR code pass (Security/Admin)
 // @access  Private (Admin, Principal, Coordinator, Security, Caretaker)
@@ -2048,8 +2097,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
     }
 
     // Verify QR code
-    const { verifyQRPass } = await import('../utils/qrCodeGenerator.js');
-    const verification = verifyQRPass(qrData);
+    const verification = verifyQRPass(qrData, { deferExpiry: true });
 
     if (!verification.valid) {
       return res.status(400).json({
@@ -2060,6 +2108,11 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
     }
 
     const { requestId, type, token, phase = type === 'leave' ? 'parent_entry' : 'gate' } = verification.payload;
+    const phases = type === 'leave' ? ['parent_entry', 'child_exit', 'child_return'] : ['gate', 'child_exit', 'child_return'];
+    if (!['leave', 'visit'].includes(type) || !phases.includes(phase) ||
+      typeof requestId !== 'string' || typeof token !== 'string' || !token) {
+      return res.status(400).json({ success: false, message: 'Invalid gate pass.', valid: false });
+    }
 
     // Find the request
     let request = null;
@@ -2093,15 +2146,41 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
       });
     }
 
+    const scanPass = phase === 'child_exit' ? request.qrPass?.childExitPass :
+      phase === 'child_return' ? request.qrPass?.childReturnPass : request.qrPass;
+    const leaveReturn = type === 'leave' && phase === 'child_return';
+    const now = new Date();
+    if (!['approved', 'completed'].includes(request.status) || (type === 'leave' && request.status !== 'approved')) {
+      return res.status(400).json({ success: false, message: 'This request is not approved for gate access.', valid: false });
+    }
+    const checkingOutVisitor = type === 'visit' && phase === 'gate' && action === 'exit' && request.qrPass?.entryTime;
+    if (!leaveReturn && !checkingOutVisitor && (!scanPass?.validUntil || now > scanPass.validUntil)) {
+      return res.status(400).json({ success: false, message: 'QR pass has expired', valid: false });
+    }
+    const tokenField = phase === 'child_exit' ? 'qrPass.childExitPass.passToken'
+      : phase === 'child_return' ? 'qrPass.childReturnPass.passToken' : 'qrPass.passToken';
+    request.$where = {
+      status: request.status,
+      [tokenField]: token,
+      'qrPass.entryTime': request.qrPass.entryTime || null,
+      'qrPass.exitTime': request.qrPass.exitTime || null,
+      'qrPass.childOutTime': request.qrPass.childOutTime || null,
+      'qrPass.childReturnTime': request.qrPass.childReturnTime || null
+    };
+    let gateAction;
+    let returnResult;
+
     // Handle entry/exit for visit requests
     if (type === 'visit') {
-      const now = new Date();
       if (phase === 'child_exit') {
         if (!request.wantsShortOuting) {
           return res.status(400).json({ success: false, message: 'This visit has no approved student outing', valid: true });
         }
         if (!request.qrPass.entryTime) {
           return res.status(400).json({ success: false, message: 'Visitor must enter before the student can go out', valid: true });
+        }
+        if (request.qrPass.exitTime) {
+          return res.status(400).json({ success: false, message: 'The visitor has already checked out.', valid: true });
         }
         if (!request.qrPass.childExitApprovedAt) {
           return res.status(400).json({ success: false, message: 'Student outing has not been approved yet', valid: true });
@@ -2110,7 +2189,8 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
           return res.status(400).json({ success: false, message: 'Student has already left for this outing', valid: true, usedAt: request.qrPass.childOutTime });
         }
         request.qrPass.childOutTime = now;
-        request.gateActors.exit = req.user.id;
+        request.gateActors.childOut = req.user.id;
+        gateAction = 'gate_exited_together';
         request.qrPass.childExitPass.usedAt = now;
         request.qrPass.childExitPass.usedBy = req.user.id;
       } else if (phase === 'child_return') {
@@ -2131,6 +2211,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         }
         request.qrPass.childReturnPass.usedAt = now;
         request.qrPass.childReturnPass.usedBy = req.user.id;
+        gateAction = request.qrPass.childReturnLateByMinutes ? 'gate_returned_late' : 'gate_returned';
       } else if (action === 'entry') {
         const { startsAt, lastEntryAt } = getVisitGateWindow(request);
         if (startsAt && now < startsAt) {
@@ -2163,6 +2244,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         request.gateActors.entry = req.user.id;
         request.qrPass.usedBy = req.user.id;
         request.checkInTime = now;
+        gateAction = 'gate_entered';
       } else if (action === 'exit') {
         if (!request.qrPass.entryTime) {
           return res.status(400).json({
@@ -2183,16 +2265,14 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         if (request.wantsShortOuting && request.qrPass.childOutTime && !request.qrPass.childReturnTime) {
           return res.status(400).json({ success: false, message: 'Student must return before the visitor can check out', valid: true });
         }
-        request.qrPass.exitTime = now;
-        request.gateActors.exit = req.user.id;
-        request.qrPass.usedBy = req.user.id;
-        request.checkOutTime = now;
+        if (!await recordVisitCheckout(request, req.user.id, now)) {
+          return res.status(409).json({ success: false, message: 'The gate record changed. Scan again to check the current status.' });
+        }
       } else {
         return res.status(400).json({ success: false, message: 'Choose entry or exit', valid: true });
       }
-      await request.save();
+      if (!checkingOutVisitor) await request.save();
     } else if (type === 'leave') {
-      const now = new Date();
 
       if (phase === 'child_exit') {
         if (!request.qrPass.entryTime) {
@@ -2226,6 +2306,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         request.qrPass.usedBy = req.user.id;
         request.qrPass.childExitPass.usedAt = now;
         request.qrPass.childExitPass.usedBy = req.user.id;
+        gateAction = 'gate_exited_together';
       } else if (phase === 'child_return') {
         if (!request.qrPass.childOutTime) {
           return res.status(400).json({
@@ -2243,17 +2324,14 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
           });
         }
 
-        request.qrPass.childReturnTime = now;
-        request.gateActors.childReturn = req.user.id;
-        if (request.qrPass.expectedDropAt && now > request.qrPass.expectedDropAt) {
-          request.qrPass.childReturnLateByMinutes = Math.ceil((now.getTime() - request.qrPass.expectedDropAt.getTime()) / (60 * 1000));
-          request.qrPass.lateReturnNotedAt = now;
-        } else {
-          request.qrPass.childReturnLateByMinutes = 0;
-          request.qrPass.lateReturnNotedAt = null;
+        const expectedDropAt = request.qrPass.expectedDropAt || getLeaveExpectedDropAt(request);
+        returnResult = await recordLeaveReturn(request, req.user.id, expectedDropAt, now);
+        if (returnResult.status) {
+          return res.status(returnResult.status).json({
+            success: false, valid: false, message: returnResult.message, lateMinutes: returnResult.lateMinutes,
+            code: returnResult.status === 410 ? 'LATE_RETURN_BLOCKED' : undefined
+          });
         }
-        request.qrPass.childReturnPass.usedAt = now;
-        request.qrPass.childReturnPass.usedBy = req.user.id;
       } else {
         if (request.qrPass.entryTime) {
           return res.status(400).json({
@@ -2267,10 +2345,12 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         request.qrPass.entryTime = now;
         request.gateActors.entry = req.user.id;
         request.qrPass.usedBy = req.user.id;
+        gateAction = 'gate_entered';
       }
 
-      await request.save();
+      if (!leaveReturn) await request.save();
     }
+    if (gateAction) await notifyGate(request, type, gateAction, now);
 
     // Prepare response
     const response = {
@@ -2285,7 +2365,11 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         : phase === 'child_exit'
           ? 'Child exit recorded. Student is now on leave.'
           : phase === 'child_return'
-            ? 'Child return recorded. Attendance can continue normally.'
+            ? returnResult.redAlert
+              ? `Red alert: Student returned ${returnResult.lateMinutes} min late with office authorization.`
+              : returnResult.lateMinutes
+                ? `Student return recorded ${returnResult.lateMinutes} min late.`
+                : 'Student return recorded.'
             : 'Parent entry recorded. Approve child exit from the gate panel when ready.',
       request: {
         requestId: request.requestId,
@@ -2293,6 +2377,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         phase,
         gateStatus: type === 'leave' ? getLeaveGateStatus(request) : getVisitGateStatus(request),
         status: request.status,
+        redAlert: returnResult?.redAlert,
         student: request.student ? {
           name: request.student.fullName,
           admissionNo: request.student.admissionNo
@@ -2341,6 +2426,9 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
     res.json(response);
 
   } catch (error) {
+    if (error.name === 'DocumentNotFoundError') {
+      return res.status(409).json({ success: false, message: 'The gate record changed. Scan again to check the current status.' });
+    }
     console.error('Error verifying QR code:', error);
     res.status(500).json({
       success: false,

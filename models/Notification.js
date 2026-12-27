@@ -5,7 +5,11 @@ const notification = new mongoose.Schema({
   subjectId: { type: mongoose.Schema.Types.ObjectId, required: true },
   studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Student' },
   kind: { type: String, enum: ['leave', 'visit', 'note'], required: true },
-  action: { type: String, enum: ['submitted', 'approved', 'rejected', 'rescheduled', 'cancelled', 'added', 'updated'], required: true },
+  action: { type: String, enum: [
+    'submitted', 'approved', 'rejected', 'rescheduled', 'cancelled', 'added', 'updated',
+    'gate_entered', 'gate_exited', 'gate_exited_together', 'gate_returned',
+    'gate_returned_late', 'gate_returned_overdue', 'gate_return_blocked'
+  ], required: true },
   eventKey: { type: String, required: true },
   readAt: { type: Date, default: null },
   nextPushAt: Date,

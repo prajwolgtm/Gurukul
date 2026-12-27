@@ -13,6 +13,8 @@ import SubDepartment from '../models/SubDepartment.js';
 import User from '../models/User.js';
 import LeaveRequest from '../models/LeaveRequest.js';
 import VisitRequest from '../models/VisitRequest.js';
+import Notification from '../models/Notification.js';
+import { generateQRPass } from '../utils/qrCodeGenerator.js';
 import '../models/Batch.js';
 import { requestParentContact } from '../utils/leaveAccess.js';
 
@@ -24,7 +26,7 @@ test('staff can request for parents without bypassing scope, approval or parent 
     await mongoose.connect(mongo.getUri(), { autoIndex: false });
     const id = () => new mongoose.Types.ObjectId();
     const admin = id(), principal = id(), coordinator = id(), parent = id(), otherParent = id(), branch = id(), student = id(), other = id();
-    const actors = { Admin: admin, Principal: principal, Coordinator: coordinator, Parent: parent, Security: id(), Teacher: id(), HOD: id() };
+    const actors = { Admin: admin, Principal: principal, Coordinator: coordinator, Parent: parent, Security: id(), Teacher: id(), HOD: id(), 'Office Staff': id() };
     await User.collection.insertMany([
       ...Object.entries(actors).map(([role, _id]) => ({ _id, role, fullName: role, email: `${_id}@example.test` })),
       { _id: otherParent, role: 'Parent', fullName: 'Other Parent', email: `${otherParent}@example.test` }
@@ -80,6 +82,11 @@ test('staff can request for parents without bypassing scope, approval or parent 
     const gateView = await call('Security', `/verify-qr/${approved.requestId}`);
     assert.equal(gateView.status, 200, JSON.stringify(gateView.body));
     assert.equal(gateView.body.request.parent.name, 'Actual Parent');
+    const pickup = await call('Security', '/verify-qr', { qrData: approved.qrPass.qrData, action: 'entry' });
+    assert.equal(pickup.status, 200, JSON.stringify(pickup.body));
+    for (const role of ['Admin', 'Principal', 'Coordinator', 'Office Staff']) {
+      assert.ok(await Notification.exists({ subjectId: approved._id, recipient: actors[role], action: 'gate_entered' }));
+    }
     const visit = {
       studentId: String(student), visitType: 'meet_student', preferredDate: '2099-01-01',
       startTime: '10:00', endTime: '11:00', purpose: 'Family visit', numberOfVisitors: 2,
@@ -134,6 +141,70 @@ test('staff can request for parents without bypassing scope, approval or parent 
     assert.equal((await call('Parent','/gate/history',undefined,otherParent)).body.total,0);
     assert.ok((await call('Parent','/gate/history',undefined,parent)).body.data.some(r=>r.id===detailedId));
     assert.equal((await call('Teacher','/gate/history')).status,403);
+    await call('Security', `/gate/visit/${detailedId}/checkout`, {}, actors.Security, 'PUT');
+    const gateAlerts = await Notification.find({ recipient: actors['Office Staff'], action: /^gate_/ }).lean();
+    assert.ok(gateAlerts.some(row => row.action === 'gate_exited_together'));
+    assert.ok(gateAlerts.some(row => row.action === 'gate_exited'));
+    assert.ok(await Notification.exists({ subjectId: ownRequest._id, recipient: actors['Office Staff'], action: 'submitted' }));
+    assert.ok(await Notification.exists({ subjectId: requestId, recipient: parent, action: 'approved' }));
+
+    async function prepareReturn(request, minutes) {
+      const now = Date.now();
+      const expectedDropAt = new Date(now - minutes * 60000);
+      const returnPass = await generateQRPass(request, 'leave', {
+        phase: 'child_return', validUntil: new Date(expectedDropAt.getTime() + 30 * 60000)
+      });
+      await LeaveRequest.updateOne({ _id: request._id }, { $set: {
+        status: 'approved', 'qrPass.entryTime': new Date(now - 2 * 86400000),
+        'qrPass.exitTime': new Date(now - 2 * 86400000), 'qrPass.childOutTime': new Date(now - 2 * 86400000),
+        'qrPass.expectedDropAt': expectedDropAt, 'qrPass.childReturnPass': returnPass
+      } });
+      return returnPass.qrData;
+    }
+    const onTime = await prepareReturn(await LeaveRequest.findById(owned.body.data[1].id), -5);
+    assert.equal((await call('Security', '/verify-qr', { qrData: onTime })).status, 200);
+    const ordinary = await prepareReturn(approved, 10);
+    const acceptedLate = await call('Security', '/verify-qr', { qrData: ordinary });
+    assert.equal(acceptedLate.status, 200, JSON.stringify(acceptedLate.body));
+    assert.ok(acceptedLate.body.request.leaveDetails.childReturnLateByMinutes >= 10);
+    assert.equal(acceptedLate.body.request.redAlert, false);
+    const overdue = await prepareReturn(ownRequest, 31);
+    const blocked = await call('Security', '/verify-qr', { qrData: overdue });
+    assert.equal(blocked.status, 410, JSON.stringify(blocked.body));
+    assert.match(blocked.body.message, /Veda Office/);
+    assert.equal((await call('Security', '/verify-qr', { qrData: overdue })).status, 410);
+    assert.equal((await LeaveRequest.findById(ownRequest._id)).qrPass.childReturnTime, null);
+    const reissue = `/gate/leave/${ownRequest._id}/reissue-return`;
+    assert.equal((await call('Security', reissue, {}, actors.Security, 'PUT')).status, 403);
+    assert.equal((await call('Office Staff', `/leave/${ownRequest._id}/review`, { action: 'approve' }, actors['Office Staff'], 'PUT')).status, 403);
+    const renewed = await call('Office Staff', reissue, {}, actors['Office Staff'], 'PUT');
+    assert.equal(renewed.status, 200, JSON.stringify(renewed.body));
+    const replacement = renewed.body.qrPass.childReturnPass.qrData;
+    assert.notEqual(replacement, overdue);
+    assert.equal((await call('Security', '/verify-qr', { qrData: overdue })).status, 404);
+    const [lateA, lateB] = await Promise.all([0, 1].map(() => call('Security', '/verify-qr', { qrData: replacement })));
+    assert.equal([lateA, lateB].filter(row => row.status === 200).length, 1);
+    assert.equal([lateA, lateB].find(row => row.status === 200).body.request.redAlert, true);
+    const recordedReturn = await LeaveRequest.findById(ownRequest._id);
+    assert.equal(String(recordedReturn.qrPass.returnOverrideBy), String(actors['Office Staff']));
+    assert.equal(String(recordedReturn.gateActors.childReturn), String(actors.Security));
+    for (const role of ['Admin', 'Principal', 'Coordinator', 'Office Staff']) {
+      const delivered = await Notification.find({ subjectId: ownRequest._id, recipient: actors[role], action: /^gate_/ }).lean();
+      assert.deepEqual(delivered.map(row => row.action).sort(), ['gate_return_blocked', 'gate_returned_overdue']);
+    }
+    assert.equal(await Notification.countDocuments({ recipient: parent, action: /^gate_/ }), 0);
+    const register = await call('Security', '/gate/history/register');
+    assert.equal(register.status, 200, JSON.stringify(register.body));
+    assert.ok(register.body.data.some(row => row.requestId === ownRequest.requestId && row.kind === 'student_return' &&
+      row.redAlert && row.actor === 'Security' && row.student.fullName === 'Example Child'));
+    assert.ok(register.body.data.some(row => row.kind === 'return_authorized' && row.actor === 'Office Staff'));
+    assert.ok(register.body.data.some(row => row.kind === 'return_blocked'));
+    assert.ok(!register.body.data.some(row => row.requestId === ownRequest.requestId && row.kind === 'parent_entry'));
+    const allRegister = await call('Security', '/gate/history/register?date=all');
+    assert.ok(allRegister.body.data.some(row => row.requestId === ownRequest.requestId && row.kind === 'parent_entry'));
+    assert.equal((await call('Parent', '/gate/history/register')).status, 403);
+    const profileHistory = await call('Admin', `/gate/history?studentId=${student}`);
+    assert.ok(profileHistory.body.data.find(row => row.id === String(ownRequest._id)).blockedReturnAt);
     const unused = await Subject.create({name:'Unused archived',code:'UA1',isActive:false});
     const linked = await Subject.create({name:'Linked archived',code:'LA1',isActive:false});
     await Exam.collection.insertOne({subjects:[{subject:linked._id}]});

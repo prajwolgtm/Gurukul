@@ -2,13 +2,13 @@ import express from 'express';
 import Notification from '../models/Notification.js';
 import User from '../models/User.js';
 import PushSubscription from '../models/PushSubscription.js';
-import { auth } from '../middleware/auth.js';
+import { officeActionAuth } from '../middleware/auth.js';
 import { permit } from '../middleware/rbac.js';
 import { NOTIFICATION_ROLES, notificationFeed, validNoticeId } from '../utils/notificationAccess.js';
 import { isPushEndpoint, pushSettings, sendTestPush } from '../utils/pushDelivery.js';
 
 const router = express.Router();
-router.use(auth, permit(...NOTIFICATION_ROLES));
+router.use(officeActionAuth, permit(...NOTIFICATION_ROLES));
 
 const safeRoute = handler => async (req, res) => {
   try {

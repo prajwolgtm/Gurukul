@@ -17,7 +17,9 @@ export async function generateQRPass(requestData, requestType, options = {}) {
     const now = new Date();
     let validUntil;
     
-    if (requestType === 'leave') {
+    if (options.validUntil) {
+      validUntil = options.validUntil;
+    } else if (requestType === 'leave') {
       // Valid until end date + 1 day buffer
       validUntil = new Date(requestData.endDate);
       validUntil.setDate(validUntil.getDate() + 1);
@@ -77,14 +79,14 @@ export async function generateQRPass(requestData, requestType, options = {}) {
  * @param {String} qrDataString - QR data string from scanned code
  * @returns {Object} Verification result
  */
-export function verifyQRPass(qrDataString) {
+export function verifyQRPass(qrDataString, { deferExpiry = false } = {}) {
   try {
     const payload = JSON.parse(qrDataString);
     const now = new Date();
     const validUntil = new Date(payload.validUntil);
     
     // Check if expired
-    if (now > validUntil) {
+    if (!Number.isFinite(validUntil.getTime()) || (!deferExpiry && now > validUntil)) {
       return {
         valid: false,
         error: 'QR pass has expired',

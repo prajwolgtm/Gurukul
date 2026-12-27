@@ -32,9 +32,9 @@ test('notification access, note visibility and device ownership are enforced', a
     const id = () => new mongoose.Types.ObjectId();
     const accounts = [
       ['admin', 'Admin'], ['principal', 'Principal'], ['assigned', 'Coordinator'], ['other', 'Coordinator'],
-      ['parent', 'Parent'], ['unrelated', 'Parent'], ['teacher', 'Teacher']
+      ['parent', 'Parent'], ['unrelated', 'Parent'], ['teacher', 'Teacher'], ['office', 'Office Staff']
     ].map(([name, role]) => ({ _id: id(), name, role, email: name + '@example.test', isActive: true }));
-    const [admin, principal, coordinator, otherCoordinator, parent, unrelatedParent, teacher] = accounts;
+    const [admin, principal, coordinator, otherCoordinator, parent, unrelatedParent, teacher, office] = accounts;
     await User.collection.insertMany(accounts);
     const branch = id(), student = id(), note = id();
     await SubDepartment.collection.insertOne({ _id: branch, coordinator: coordinator._id });
@@ -74,6 +74,7 @@ test('notification access, note visibility and device ownership are enforced', a
     assert.equal((await call(coordinator)).data.unreadCount, 3);
     assert.equal((await call(unrelatedParent)).data.unreadCount, 0);
     assert.equal((await call(teacher)).status, 403);
+    assert.equal((await call(office)).data.unreadCount, 3);
     const leaveAlert = await Notification.findOne({ recipient: admin._id, kind: 'leave' }).lean();
     assert.deepEqual(await authorizedPushPreview(leaveAlert, admin), {
       id: String(leaveAlert._id), title: 'New leave request', body: 'Student: Test Student'
@@ -93,6 +94,7 @@ test('notification access, note visibility and device ownership are enforced', a
     await notifyNote({ _id: student }, noteRow, 'added', admin._id);
     assert.equal((await call(parent)).data.items.length, 1);
     assert.equal((await call(coordinator)).data.items.filter(item => item.title.includes('note')).length, 1);
+    assert.equal((await call(office)).data.items.some(item => item.title.includes('note')), false);
     await Student.collection.updateOne({ _id: student }, { $set: { 'notes.0.visibility': 'all' } });
     await notifyNote({ _id: student }, { ...noteRow, updatedAt: new Date() }, 'updated', admin._id);
     const visibleNote = (await call(parent)).data.items.find(item => item.title === 'Student note updated');
@@ -110,6 +112,10 @@ test('notification access, note visibility and device ownership are enforced', a
 
     const keys = { p256dh: Buffer.alloc(65).toString('base64url'), auth: Buffer.alloc(16).toString('base64url') };
     const endpoint = 'https://fcm.googleapis.com/fcm/send/sample';
+    const officeEndpoint = 'https://fcm.googleapis.com/fcm/send/office';
+    assert.equal((await call(office, '/subscription', 'PUT', { endpoint: officeEndpoint, keys })).status, 200);
+    assert.equal((await call(office, '/read', 'PATCH', { all: true })).status, 200);
+    assert.equal((await call(office, '/subscription', 'DELETE', { endpoint: officeEndpoint })).status, 200);
     assert.equal((await call(admin, '/subscription', 'PUT', { endpoint, keys })).status, 200);
     const send = mock.method(webPush, 'sendNotification', async () => ({ statusCode: 201 }));
     assert.equal((await call(principal, '/test', 'POST', { endpoint })).status, 404);

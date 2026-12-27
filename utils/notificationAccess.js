@@ -7,7 +7,7 @@ import User from '../models/User.js';
 import { ROLES } from './roles.js';
 
 const managers = [ROLES.ADMIN, ROLES.PRINCIPAL];
-export const NOTIFICATION_ROLES = [...managers, ROLES.COORDINATOR, ROLES.PARENT];
+export const NOTIFICATION_ROLES = [...managers, ROLES.COORDINATOR, ROLES.PARENT, ROLES.OFFICE_STAFF];
 const sameId = (left, right) => left && right && String(left._id || left) === String(right._id || right);
 
 const parentIsLinked = (student, user) => {
@@ -26,7 +26,7 @@ async function loadContext(notification) {
   }
   const Model = notification.kind === 'leave' ? LeaveRequest : VisitRequest;
   const request = await Model.findById(notification.subjectId)
-    .select('requestId student requestedBy onBehalfOfParent personToMeet').lean();
+    .select('requestId student requestedBy onBehalfOfParent personToMeet qrPass.childReturnLateByMinutes').lean();
   if (!request) return null;
   const student = request.student && await Student.findById(request.student)
     .select('fullName linkedStudent guardianEmail email subDepartments').lean();
@@ -37,6 +37,7 @@ export async function canReceiveNotification(notification, user, context, branch
   const subject = context === undefined ? await loadContext(notification) : context;
   if (!subject || user.isActive === false || ['suspended', 'rejected'].includes(user.accountStatus)) return false;
   if (managers.includes(user.role)) return true;
+  if (user.role === ROLES.OFFICE_STAFF) return notification.kind !== 'note';
   const { student, note, request } = subject;
   if (user.role === ROLES.COORDINATOR) {
     if (notification.kind === 'visit' && sameId(request?.personToMeet, user._id || user.id)) return true;
@@ -46,6 +47,7 @@ export async function canReceiveNotification(notification, user, context, branch
   }
   if (user.role !== ROLES.PARENT) return false;
   if (note) return note.visibility === 'all' && parentIsLinked(student, user);
+  if (notification.action.startsWith('gate_')) return false;
   return notification.action !== 'submitted' && (
     (!request.onBehalfOfParent && sameId(request.requestedBy, user._id || user.id)) || parentIsLinked(student, user)
   );
@@ -61,7 +63,7 @@ export async function notificationRecipients(notification, actorId) {
   const parentIds = [student?.linkedStudent, request?.onBehalfOfParent ? null : request?.requestedBy].filter(Boolean);
   const email = !student?.linkedStudent ? student?.guardianEmail?.trim().toLowerCase() : null;
   const candidates = await User.find({ isActive: { $ne: false }, $or: [
-    { role: { $in: managers } },
+    { role: { $in: notification.kind === 'note' ? managers : [...managers, ROLES.OFFICE_STAFF] } },
     { role: ROLES.COORDINATOR, _id: { $in: [
       ...coordinatorIds, ...(notification.kind === 'visit' && request?.personToMeet ? [request.personToMeet] : [])
     ] } },
@@ -80,6 +82,16 @@ export async function notificationRecipients(notification, actorId) {
 
 export function notificationTitle({ kind, action }) {
   if (kind === 'note') return action === 'added' ? 'New student note' : 'Student note updated';
+  switch (action) {
+    case 'gate_entered': return kind === 'leave' ? 'Parent entered for leave pickup' : 'Parent entered for visit';
+    case 'gate_exited': return 'Parent left after visit';
+    case 'gate_exited_together': return 'Parent and student left the gate';
+    case 'gate_returned': return kind === 'leave' ? 'Student returned from leave' : 'Student returned from visit outing';
+    case 'gate_returned_late': return 'Student returned late';
+    case 'gate_returned_overdue': return 'Red alert: Student returned late';
+    case 'gate_return_blocked': return 'Red alert: Return QR expired';
+    default: break;
+  }
   const label = kind === 'leave' ? 'Leave' : 'Visit';
   return action === 'submitted' ? 'New ' + label.toLowerCase() + ' request' : label + ' request ' + action;
 }
@@ -89,10 +101,13 @@ export async function authorizedPushPreview(notice, user) {
   if (!await canReceiveNotification(notice, user, context)) return null;
   const name = context.student?.fullName?.replace(/\s+/gu, ' ').trim();
   const studentName = name && Array.from(name).slice(0, 80).join('');
+  const lateMinutes = context.request?.qrPass?.childReturnLateByMinutes;
+  const lateDetail = notice.action === 'gate_return_blocked' ? ' · Over 30 min late · Office approval required' :
+    ['gate_returned_late', 'gate_returned_overdue'].includes(notice.action) && lateMinutes ? ' · ' + lateMinutes + ' min late' : '';
   return {
     id: String(notice._id),
     title: notificationTitle(notice),
-    body: studentName ? 'Student: ' + studentName : 'Open Gurukul to view details.'
+    body: studentName ? 'Student: ' + studentName + lateDetail : 'Open Gurukul to view details.'
   };
 }
 

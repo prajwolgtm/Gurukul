@@ -4,7 +4,7 @@ import mongoose from 'mongoose';
 import User from '../models/User.js';
 import { isSuperAdmin } from '../utils/accountRoles.js';
 
-export const auth = async (req, res, next) => {
+const authenticate = allowOfficeAction => async (req, res, next) => {
   const header = req.headers.authorization;
   
   if (!header?.startsWith('Bearer ')) {
@@ -27,7 +27,7 @@ export const auth = async (req, res, next) => {
       return res.status(401).json({ success: false, message: 'Account access changed. Please sign in again.' });
     }
     req.user = { ...payload, isSuperAdmin: isSuperAdmin(account) };
-    if (account.role === 'Office Staff' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    if (!allowOfficeAction && account.role === 'Office Staff' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
       return res.status(403).json({
         success: false,
         message: 'Office Staff accounts have read-only access.'
@@ -41,6 +41,9 @@ export const auth = async (req, res, next) => {
     });
   }
 };
+
+export const auth = authenticate(false);
+export const officeActionAuth = authenticate(true);
 
 // Optional auth - doesn't fail if no token
 export const optionalAuth = (req, res, next) => {

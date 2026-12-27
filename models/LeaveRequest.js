@@ -210,6 +210,10 @@ const LeaveRequestSchema = withTimestamps(new mongoose.Schema({
       type: Date,
       default: null
     },
+    blockedReturnAt: Date,
+    blockedReturnBy: { type: oid, ref: 'User' },
+    returnOverrideAt: Date,
+    returnOverrideBy: { type: oid, ref: 'User' },
     exitTime: {
       type: Date,
       default: null

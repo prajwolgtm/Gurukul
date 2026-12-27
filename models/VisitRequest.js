@@ -23,7 +23,7 @@ const VisitRequestSchema = withTimestamps(new mongoose.Schema({
   visitReason: { type: String, enum: ['regular', 'medical_emergency', 'academic_discussion', 'other'] },
   wantsShortOuting: { type: Boolean, default: false },
   vehicleDetails: { type: String, maxlength: 200 },
-  gateActors: { entry: { type: oid, ref: 'User' }, exit: { type: oid, ref: 'User' }, childReturn: { type: oid, ref: 'User' } },
+  gateActors: { entry: { type: oid, ref: 'User' }, exit: { type: oid, ref: 'User' }, childOut: { type: oid, ref: 'User' }, childReturn: { type: oid, ref: 'User' } },
 
   student: {
     type: oid,
