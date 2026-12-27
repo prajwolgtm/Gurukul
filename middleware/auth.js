@@ -1,6 +1,10 @@
 import jwt from 'jsonwebtoken';
 
-export const auth = (req, res, next) => {
+import mongoose from 'mongoose';
+import User from '../models/User.js';
+import { isSuperAdmin } from '../utils/accountRoles.js';
+
+export const auth = async (req, res, next) => {
   const header = req.headers.authorization;
   
   if (!header?.startsWith('Bearer ')) {
@@ -14,8 +18,16 @@ export const auth = (req, res, next) => {
   
   try {
     const payload = jwt.verify(token, process.env.JWT_SECRET);
-    req.user = payload; // { id, role, email, fullName }
-    if (payload.role === 'Office Staff' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    if (!mongoose.isObjectIdOrHexString(payload.id)) {
+      return res.status(401).json({ success: false, message: 'Invalid session.' });
+    }
+    const account = await User.findById(payload.id).select('role isActive roleChangedAt').lean();
+    if (!account || account.isActive === false || account.role !== payload.role ||
+      (account.roleChangedAt && account.roleChangedAt.getTime() !== payload.roleRevision)) {
+      return res.status(401).json({ success: false, message: 'Account access changed. Please sign in again.' });
+    }
+    req.user = { ...payload, isSuperAdmin: isSuperAdmin(account) };
+    if (account.role === 'Office Staff' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
       return res.status(403).json({
         success: false,
         message: 'Office Staff accounts have read-only access.'

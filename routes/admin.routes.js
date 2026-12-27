@@ -501,6 +501,10 @@ router.post('/users/create', auth, permit(ROLES.ADMIN), async (req, res) => {
     }
 
     // Validate role (exclude parent as it has special registration)
+    if (role === ROLES.ADMIN && !req.user.isSuperAdmin) {
+      return res.status(403).json({ success: false, message: 'Only Super Admins can create Admin accounts.' });
+    }
+
     const allowedRoles = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.HOD, ROLES.TEACHER, ROLES.SECURITY, ROLES.CARETAKER];
     if (!allowedRoles.includes(role)) {
       return res.status(400).json({
@@ -615,4 +619,4 @@ router.get('/departments/:id/batches', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL
   }
 });
 
-export default router; 
+export default router;

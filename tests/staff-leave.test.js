@@ -24,7 +24,11 @@ test('staff can request for parents without bypassing scope, approval or parent 
     await mongoose.connect(mongo.getUri(), { autoIndex: false });
     const id = () => new mongoose.Types.ObjectId();
     const admin = id(), principal = id(), coordinator = id(), parent = id(), otherParent = id(), branch = id(), student = id(), other = id();
-    await User.collection.insertMany([{ _id: admin, fullName: 'Admin' }, { _id: principal, fullName: 'Principal' }, { _id: coordinator, fullName: 'Coordinator' }, { _id: parent, fullName: 'Parent' }].map(user => ({ ...user, email: `${user._id}@example.test` })));
+    const actors = { Admin: admin, Principal: principal, Coordinator: coordinator, Parent: parent, Security: id(), Teacher: id(), HOD: id() };
+    await User.collection.insertMany([
+      ...Object.entries(actors).map(([role, _id]) => ({ _id, role, fullName: role, email: `${_id}@example.test` })),
+      { _id: otherParent, role: 'Parent', fullName: 'Other Parent', email: `${otherParent}@example.test` }
+    ]);
     await SubDepartment.collection.insertOne({ _id: branch, coordinator });
     await Student.collection.insertMany([
       { _id: student, fullName: 'Example Child', admissionNo: '1/2026', status: 'active', isActive: true, subDepartments: [branch], linkedStudent: parent },
@@ -32,7 +36,7 @@ test('staff can request for parents without bypassing scope, approval or parent 
     ]);
     const app = express(); app.use(express.json()); app.use('/requests', router); app.use('/requests/exams', examRouter);
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
-    const call = async (role, path, body, userId = admin, method = body ? 'POST' : 'GET') => {
+    const call = async (role, path, body, userId = actors[role], method = body ? 'POST' : 'GET') => {
       const response = await fetch(`http://127.0.0.1:${server.address().port}/requests${path}`, {
         method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwt.sign({ id: String(userId), role }, process.env.JWT_SECRET)}` },
         body: body ? JSON.stringify(body) : undefined

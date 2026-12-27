@@ -5,6 +5,7 @@ import User from '../models/User.js';
 import Student from '../models/Student.js';
 import { auth } from '../middleware/auth.js';
 import { permit } from '../middleware/rbac.js';
+import { isSuperAdmin } from '../utils/accountRoles.js';
 import { ROLES } from '../utils/roles.js';
 
 const router = express.Router();
@@ -48,6 +49,7 @@ router.post('/register', async (req, res) => {
         id: user._id, 
         email: user.email, 
         role: user.role,
+        roleRevision: user.roleChangedAt?.getTime(),
         fullName: user.fullName 
       },
       process.env.JWT_SECRET,
@@ -195,6 +197,10 @@ router.post('/register-staff', auth, permit(ROLES.ADMIN), async (req, res) => {
     }
 
     // Validate role (exclude parent as it has special registration)
+    if (role === ROLES.ADMIN && !req.user.isSuperAdmin) {
+      return res.status(403).json({ success: false, message: 'Only Super Admins can create Admin accounts.' });
+    }
+
     const allowedRoles = [ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.HOD, ROLES.TEACHER, ROLES.SECURITY, ROLES.CARETAKER, ROLES.OFFICE_STAFF];
     if (!allowedRoles.includes(role)) {
       return res.status(400).json({
@@ -226,6 +232,7 @@ router.post('/register-staff', auth, permit(ROLES.ADMIN), async (req, res) => {
         id: user._id, 
         email: user.email, 
         role: user.role,
+        roleRevision: user.roleChangedAt?.getTime(),
         fullName: user.fullName 
       },
       process.env.JWT_SECRET,
@@ -433,7 +440,12 @@ router.post('/login-parent', async (req, res) => {
         console.log('✅ Linked student to parent user');
       }
     } else {
-      console.log('👤 Existing parent user found');
+      if (parentUser.role !== ROLES.PARENT) {
+        return res.status(403).json({ success: false, message: 'Use a parent contact separate from a staff account.' });
+      }
+      if (parentUser.isActive === false) {
+        return res.status(403).json({ success: false, message: 'This parent account is inactive.' });
+      }
       // Verify password matches DOB
       const isMatch = await parentUser.matchPassword(dob);
       console.log('🔑 Password match:', isMatch);
@@ -445,13 +457,6 @@ router.post('/login-parent', async (req, res) => {
         await parentUser.save();
       }
       
-      // Ensure parent user has correct role and is active
-      if (parentUser.role !== ROLES.PARENT) {
-        parentUser.role = ROLES.PARENT;
-      }
-      if (!parentUser.isActive) {
-        parentUser.isActive = true;
-      }
       if (parentUser.isModified()) {
         await parentUser.save();
         // Re-select password after save to ensure we have the hashed version
@@ -644,6 +649,7 @@ router.post('/login', async (req, res) => {
         id: user._id, 
         email: user.email, 
         role: user.role,
+        roleRevision: user.roleChangedAt?.getTime(),
         fullName: user.fullName 
       },
       process.env.JWT_SECRET,
@@ -659,6 +665,7 @@ router.post('/login', async (req, res) => {
         fullName: user.fullName,
         email: user.email,
         role: user.role,
+        isSuperAdmin: isSuperAdmin(user),
         lastLogin: user.lastLogin,
         ...(linkedStudent && { linkedStudent })
       }
@@ -715,6 +722,7 @@ router.get('/me', auth, async (req, res) => {
         fullName: user.fullName,
         email: user.email,
         role: user.role,
+        isSuperAdmin: isSuperAdmin(user),
         phone: user.phone,
         isActive: user.isActive,
         lastLogin: user.lastLogin,
@@ -859,4 +867,4 @@ router.post('/verify-student', async (req, res) => {
   }
 });
 
-export default router; 
+export default router;

@@ -1,3 +1,4 @@
+import { canManageCredentials } from '../utils/accountRoles.js';
 import express from 'express';
 import bcrypt from 'bcryptjs';
 import User from '../models/User.js';
@@ -188,6 +189,9 @@ router.post('/', auth, async (req, res) => {
       });
     }
 
+    if (role === ROLES.ADMIN && !req.user.isSuperAdmin) {
+      return res.status(403).json({ success: false, message: 'Only Super Admins can create Admin accounts.' });
+    }
     if (!TEACHING_ROLES.includes(role)) {
       return res.status(400).json({
         success: false,
@@ -330,12 +334,18 @@ router.put('/:id', auth, async (req, res) => {
       });
     }
 
+    if (role && role !== teacher.user.role) {
+      return res.status(403).json({ success: false, message: 'Use User accounts to change roles.' });
+    }
+    if (!canManageCredentials(req.user, teacher.user)) {
+      return res.status(403).json({ success: false, message: 'You cannot manage this account.' });
+    }
+
     // Update user account
     if (fullName || phone !== undefined || role) {
       await User.findByIdAndUpdate(teacher.user._id, {
         ...(fullName && { fullName }),
-        ...(phone !== undefined && { phone }),
-        ...(role && TEACHER_MANAGERS.includes(userRole) && { role })
+        ...(phone !== undefined && { phone })
       });
     }
 
@@ -426,6 +436,10 @@ router.put('/:id/verify', auth, async (req, res) => {
     // Get the user ID (could be ObjectId or populated object)
     const userIdToVerify = teacher.user?._id || teacher.user;
     
+    const account = await User.findById(userIdToVerify).select('role').lean();
+    if (account && !canManageCredentials(req.user, account)) {
+      return res.status(403).json({ success: false, message: 'You cannot manage this account.' });
+    }
     // Update Teacher model
     const updatedTeacher = await Teacher.findByIdAndUpdate(
       req.params.id,
@@ -490,6 +504,10 @@ router.put('/:id/verification', auth, async (req, res) => {
       return res.status(404).json({ success: false, message: 'Teacher not found' });
     }
 
+    const account = await User.findById(teacher.user).select('role').lean();
+    if (!canManageCredentials(req.user, account)) {
+      return res.status(403).json({ success: false, message: 'You cannot manage this account.' });
+    }
     const verificationUpdate = isVerified
       ? { isVerified: true, verifiedBy: req.user.id, verifiedAt: new Date() }
       : { isVerified: false, verifiedBy: null, verifiedAt: null };
@@ -532,6 +550,10 @@ router.put('/:id/status', auth, async (req, res) => {
       return res.status(404).json({ success: false, message: 'Teacher not found' });
     }
 
+    const account = await User.findById(teacher.user).select('role').lean();
+    if (account?.role === ROLES.ADMIN) {
+      return res.status(403).json({ success: false, message: 'Change the Admin role before changing employment status.' });
+    }
     const isActive = ['active', 'on_leave'].includes(status);
     await Promise.all([
       Teacher.findByIdAndUpdate(teacher._id, { status }, { runValidators: true }),
@@ -654,17 +676,14 @@ router.delete('/:id', auth, async (req, res) => {
       });
     }
 
+    const teacherUser = await User.findById(teacher.user).select('role').lean();
+    if (teacherUser?.role === ROLES.ADMIN) {
+      return res.status(403).json({ success: false, message: 'Change the Admin role before archiving or deleting this account.' });
+    }
+
     if (req.query.permanent === 'true') {
       if (teacher.user.toString() === req.user.id) {
         return res.status(400).json({ success: false, message: 'You cannot permanently delete your own account' });
-      }
-
-      const teacherUser = await User.findById(teacher.user).select('role');
-      if (teacherUser?.role === ROLES.ADMIN) {
-        const adminCount = await User.countDocuments({ role: ROLES.ADMIN, isActive: true });
-        if (adminCount <= 1) {
-          return res.status(400).json({ success: false, message: 'The last active Admin account cannot be deleted' });
-        }
       }
 
       await Promise.all([

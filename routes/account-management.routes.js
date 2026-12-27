@@ -1,4 +1,6 @@
 import express from 'express';
+import mongoose from 'mongoose';
+import { allowedRoleChanges, canManageCredentials, isSuperAdmin, STAFF_ROLES, SUPER_ADMIN, superAdminIds } from '../utils/accountRoles.js';
 import User from '../models/User.js';
 import Teacher from '../models/Teacher.js';
 import { auth } from '../middleware/auth.js';
@@ -6,6 +8,96 @@ import { permit } from '../middleware/rbac.js';
 import { ROLES, ACCOUNT_MANAGERS, TEACHER_VERIFIERS, FULL_ACCESS_ROLES } from '../utils/roles.js';
 
 const router = express.Router();
+
+const accountFields = 'fullName email role accountStatus isActive isVerified createdAt';
+const directoryRoles = [SUPER_ADMIN, ...STAFF_ROLES, ROLES.PARENT, ROLES.STUDENT];
+
+const accountRow = (account, actor) => ({
+  ...account,
+  role: isSuperAdmin(account) ? SUPER_ADMIN : account.role,
+  allowedRoles: allowedRoleChanges(actor, account)
+});
+
+router.get('/directory', auth, permit(ROLES.ADMIN), async (req, res) => {
+  try {
+    const { role, search } = req.query;
+    if ((role && !directoryRoles.includes(role)) || (search !== undefined && typeof search !== 'string')) {
+      return res.status(400).json({ success: false, message: 'Invalid directory filters.' });
+    }
+
+    const superIds = superAdminIds().map(id => new mongoose.Types.ObjectId(id));
+    const filter = {};
+    if (role === SUPER_ADMIN) Object.assign(filter, { role: ROLES.ADMIN, _id: { $in: superIds } });
+    else if (role) {
+      filter.role = role;
+      if (role === ROLES.ADMIN) filter._id = { $nin: superIds };
+    }
+
+    const term = search?.trim().slice(0, 100);
+    if (term) {
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const match = new RegExp(escaped, 'i');
+      filter.$or = [{ fullName: match }, { email: match }];
+      if (mongoose.isObjectIdOrHexString(term)) filter.$or.push({ _id: term });
+    }
+
+    const pageSize = 25;
+    const requested = Math.max(1, Math.min(100000, Number.parseInt(req.query.page, 10) || 1));
+    const [totalMatches, counts] = await Promise.all([
+      User.countDocuments(filter),
+      User.aggregate([
+        { $group: { _id: { $cond: [
+          { $and: [{ $eq: ['$role', ROLES.ADMIN] }, { $in: ['$_id', superIds] }] },
+          SUPER_ADMIN, '$role'
+        ] }, count: { $sum: 1 } } }
+      ])
+    ]);
+    const totalPages = Math.max(1, Math.ceil(totalMatches / pageSize));
+    const page = Math.min(requested, totalPages);
+    const accounts = await User.find(filter).select(accountFields)
+      .sort({ createdAt: -1, _id: -1 }).skip((page - 1) * pageSize).limit(pageSize).lean();
+
+    res.json({
+      accounts: accounts.map(account => accountRow(account, req.user)),
+      roles: directoryRoles,
+      counts: Object.fromEntries(counts.map(({ _id, count }) => [_id || 'Unassigned', count])),
+      totalMatches, page, totalPages
+    });
+  } catch (error) {
+    console.error('Account directory failed:', error.message);
+    res.status(500).json({ success: false, message: 'Unable to load accounts.' });
+  }
+});
+
+router.patch('/directory/:userId/role', auth, permit(ROLES.ADMIN), async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const { role, currentRole } = req.body;
+    if (!mongoose.isObjectIdOrHexString(userId) || !STAFF_ROLES.includes(role)) {
+      return res.status(400).json({ success: false, message: 'Choose a valid account and staff role.' });
+    }
+
+    const account = await User.findById(userId).select(accountFields).lean();
+    if (!account) return res.status(404).json({ success: false, message: 'Account not found.' });
+    if (account.role !== currentRole) return res.status(409).json({ success: false, message: 'The role changed. Refresh the list and try again.' });
+    if (!allowedRoleChanges(req.user, account).includes(role)) {
+      return res.status(403).json({ success: false, message: 'You cannot make this role change.' });
+    }
+    if (role === ROLES.ADMIN && (account.isActive === false || account.accountStatus !== 'verified' || !account.isVerified)) {
+      return res.status(400).json({ success: false, message: 'Only an active, verified account can become an Admin.' });
+    }
+    const updated = await User.findOneAndUpdate(
+      { _id: userId, role: currentRole, ...(role === ROLES.ADMIN ? { isActive: true, isVerified: true, accountStatus: 'verified' } : {}) },
+      { $set: { role, roleChangedAt: new Date(), roleChangedBy: req.user.id } },
+      { new: true, runValidators: true }
+    ).select(accountFields).lean();
+    if (!updated) return res.status(409).json({ success: false, message: 'The account changed. Refresh the list and try again.' });
+    res.json({ success: true, account: accountRow(updated, req.user) });
+  } catch (error) {
+    console.error('Role update failed:', error.message);
+    res.status(500).json({ success: false, message: 'Unable to update the role.' });
+  }
+});
 
 // ==================== ACCOUNT MANAGEMENT ROUTES ====================
 
@@ -40,7 +132,9 @@ router.get('/all-accounts', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.P
   try {
     const { role, status, verified, active, page = 1, limit = 20 } = req.query;
     
-    // Build filter query
+    if (req.user.role !== ROLES.ADMIN && role !== ROLES.TEACHER) {
+      return res.status(403).json({ success: false, message: 'Only Admins can view the full directory.' });
+    }
     const filter = {};
     if (role) filter.role = role;
     if (status) filter.accountStatus = status;
@@ -87,6 +181,9 @@ router.post('/verify-account/:userId', auth, permit(ROLES.ADMIN, ROLES.COORDINAT
     const { notes } = req.body;
 
     const user = await User.findById(userId);
+    if (user && !canManageCredentials(req.user, user)) {
+      return res.status(403).json({ success: false, message: 'You cannot manage this account.' });
+    }
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -142,6 +239,9 @@ router.post('/reject-account/:userId', auth, permit(ROLES.ADMIN, ROLES.COORDINAT
     }
 
     const user = await User.findById(userId);
+    if (user && !canManageCredentials(req.user, user)) {
+      return res.status(403).json({ success: false, message: 'You cannot manage this account.' });
+    }
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -189,6 +289,9 @@ router.post('/suspend-account/:userId', auth, permit(ROLES.ADMIN, ROLES.COORDINA
     }
 
     const user = await User.findById(userId);
+    if (user && !canManageCredentials(req.user, user)) {
+      return res.status(403).json({ success: false, message: 'You cannot manage this account.' });
+    }
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -237,6 +340,9 @@ router.post('/reactivate-account/:userId', auth, permit(ROLES.ADMIN, ROLES.COORD
     const { userId } = req.params;
 
     const user = await User.findById(userId);
+    if (user && !canManageCredentials(req.user, user)) {
+      return res.status(403).json({ success: false, message: 'You cannot manage this account.' });
+    }
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -294,6 +400,10 @@ router.post('/create-staff-account', auth, permit(ROLES.ADMIN), async (req, res)
     }
 
     // Validate role
+    if (role === ROLES.ADMIN && !req.user.isSuperAdmin) {
+      return res.status(403).json({ success: false, message: 'Only Super Admins can create Admin accounts.' });
+    }
+
     const allowedRoles = [ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.HOD, ROLES.TEACHER, ROLES.SECURITY, ROLES.OFFICE_STAFF];
     if (!allowedRoles.includes(role)) {
       return res.status(400).json({
@@ -386,7 +496,7 @@ router.post('/create-staff-account', auth, permit(ROLES.ADMIN), async (req, res)
 // @route   GET /api/account-management/account-stats
 // @desc    Get account statistics
 // @access  Private (Admin/Coordinator only)
-router.get('/account-stats', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL), async (req, res) => {
+router.get('/account-stats', auth, permit(ROLES.ADMIN), async (req, res) => {
   try {
     const stats = await Promise.all([
       User.countDocuments({ accountStatus: 'pending' }),
@@ -457,6 +567,9 @@ router.put('/update-account/:userId', auth, permit(ROLES.ADMIN, ROLES.COORDINATO
     const { fullName, email, phone, employeeId, role } = req.body;
 
     const user = await User.findById(userId);
+    if (user && !canManageCredentials(req.user, user)) {
+      return res.status(403).json({ success: false, message: 'You cannot manage this account.' });
+    }
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -478,35 +591,8 @@ router.put('/update-account/:userId', auth, permit(ROLES.ADMIN, ROLES.COORDINATO
     if (phone) user.phone = phone;
     if (employeeId) user.employeeId = employeeId;
     
-    // Role changes require special handling
     if (role && role !== user.role) {
-      const allowedRoles = [ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.HOD, ROLES.TEACHER, ROLES.SECURITY];
-      if (!allowedRoles.includes(role)) {
-        return res.status(400).json({
-          success: false,
-          message: `Invalid role. Allowed roles: ${allowedRoles.join(', ')}`
-        });
-      }
-      
-      // Only Admin can assign Coordinator role
-      if (role === ROLES.COORDINATOR && req.user.role !== ROLES.ADMIN) {
-        return res.status(403).json({
-          success: false,
-          message: 'Only Admin can assign Coordinator role'
-        });
-      }
-      
-      user.role = role;
-      
-      // Re-evaluate verification status based on new role
-      if ([ROLES.COORDINATOR, ROLES.PRINCIPAL].includes(role)) {
-        user.isVerified = true;
-        user.accountStatus = 'verified';
-        user.verifiedBy = req.user.id;
-        user.verifiedAt = new Date();
-      } else if (role === ROLES.TEACHER && user.accountStatus === 'verified') {
-        // Keep verified status for teachers who were already verified
-      }
+      return res.status(403).json({ success: false, message: 'Use User accounts to change roles.' });
     }
 
     await user.save();
@@ -549,6 +635,9 @@ router.post('/verify-by-email', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROL
     }
 
     const user = await User.findOne({ email: email.toLowerCase() });
+    if (user && !canManageCredentials(req.user, user)) {
+      return res.status(403).json({ success: false, message: 'You cannot manage this account.' });
+    }
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -622,7 +711,7 @@ router.post('/sync-teacher-verification', auth, permit(ROLES.ADMIN, ROLES.COORDI
         }
 
         // If user is not verified, verify it
-        if (!user.isVerified || user.accountStatus !== 'verified') {
+        if (canManageCredentials(req.user, user) && (!user.isVerified || user.accountStatus !== 'verified')) {
           await user.verifyAccount(req.user.id);
           synced++;
         }
@@ -669,6 +758,9 @@ router.post('/reset-password', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLE
     }
 
     const user = await User.findOne({ email: email.toLowerCase().trim() });
+    if (user && !canManageCredentials(req.user, user)) {
+      return res.status(403).json({ success: false, message: 'You cannot manage this account.' });
+    }
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -714,6 +806,9 @@ router.post('/fix-double-hashed-passwords', auth, permit(ROLES.ADMIN), async (re
     }
 
     const user = await User.findOne({ email: email.toLowerCase().trim() }).select('+password');
+    if (user && !canManageCredentials(req.user, user)) {
+      return res.status(403).json({ success: false, message: 'You cannot manage this account.' });
+    }
     if (!user) {
       return res.status(404).json({
         success: false,

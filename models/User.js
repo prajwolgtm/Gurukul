@@ -29,6 +29,8 @@ const UserSchema = withTimestamps(new mongoose.Schema({
     enum: Object.values(ROLES),
     default: ROLES.PARENT
   },
+  roleChangedAt: Date,
+  roleChangedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   phone: {
     type: String,
     validate: validators.phone
@@ -347,4 +349,4 @@ UserSchema.methods.canAccessSystem = function() {
   return this.isActive && this.isVerified && this.accountStatus === 'verified';
 };
 
-export default mongoose.model('User', UserSchema); 
+export default mongoose.model('User', UserSchema);
