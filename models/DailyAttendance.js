@@ -215,6 +215,9 @@ const DailyAttendanceSchema = withTimestamps(new mongoose.Schema({
     }
   },
   
+  // Keep the last Sick mark after later sessions or corrections.
+  lastSickMarkedAt: Date,
+
   // Overall attendance statistics
   overallStatus: {
     type: String,
@@ -263,7 +266,8 @@ const DailyAttendanceSchema = withTimestamps(new mongoose.Schema({
 DailyAttendanceSchema.index({ 'student': 1, 'attendanceDate': 1 }, { unique: true });
 DailyAttendanceSchema.index({ attendanceDate: 1 }); // Fast date queries
 DailyAttendanceSchema.index({ student: 1 }); // Fast student queries
-DailyAttendanceSchema.index({ isActive: 1 }); // Fast active records filter
+DailyAttendanceSchema.index({ isActive: 1 });
+DailyAttendanceSchema.index({ lastSickMarkedAt: 1 }, { sparse: true }); // Fast active records filter
 
 // Pre-save middleware to calculate statistics
 DailyAttendanceSchema.pre('save', function(next) {
@@ -307,8 +311,16 @@ DailyAttendanceSchema.virtual('dayOfWeek').get(function() {
 // Method to mark a specific session
 DailyAttendanceSchema.methods.markSession = function(sessionKey, status, markedBy, notes = '') {
   if (this.sessions[sessionKey]) {
+    const now = new Date();
+    const previous = this.sessions[sessionKey];
+    if (status === 'Sick') {
+      this.lastSickMarkedAt = now;
+    } else if (previous.status === 'Sick') {
+      const priorMark = previous.timeMarked || this.attendanceDate;
+      if (!this.lastSickMarkedAt || priorMark > this.lastSickMarkedAt) this.lastSickMarkedAt = priorMark;
+    }
     this.sessions[sessionKey].status = status;
-    this.sessions[sessionKey].timeMarked = new Date();
+    this.sessions[sessionKey].timeMarked = now;
     this.sessions[sessionKey].markedBy = markedBy;
     this.sessions[sessionKey].notes = notes;
   }
@@ -421,4 +433,4 @@ DailyAttendanceSchema.statics.getAttendanceSummary = async function(date, totalS
   };
 };
 
-export default mongoose.model('DailyAttendance', DailyAttendanceSchema); 
+export default mongoose.model('DailyAttendance', DailyAttendanceSchema);

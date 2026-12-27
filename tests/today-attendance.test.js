@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import express from 'express';
+import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import attendance from '../routes/attendance.routes.js';
+import profile from '../routes/student-profile.routes.js';
+import DailyAttendance from '../models/DailyAttendance.js';
+import LeaveRequest from '../models/LeaveRequest.js';
+import Student from '../models/Student.js';
+import User from '../models/User.js';
+import { attendanceDay, loadTodayAttendance } from '../utils/todayAttendance.js';
+
+test('attendance categories show unique students and sick marks persist until profile recovery', async () => {
+  const mongo = await MongoMemoryServer.create();
+  let server;
+  try {
+    process.env.JWT_SECRET = 'local-attendance-test';
+    await mongoose.connect(mongo.getUri(), { autoIndex: false, autoCreate: false });
+    await Promise.all(Object.values(mongoose.models).map(model => model.init()));
+    const id = () => new mongoose.Types.ObjectId();
+    const admin = id(), teacher = id(), sick = id(), absent = id(), leave = id();
+    await User.collection.insertMany([
+      { _id: admin, role: 'Admin', fullName: 'Example Admin', email: 'admin@example.test' },
+      { _id: teacher, role: 'Teacher', fullName: 'Example Teacher', email: 'teacher@example.test' }
+    ]);
+    await Student.collection.insertMany([sick, absent, leave].map((_id, index) => ({
+      _id, fullName: 'Example ' + index, admissionNo: String(index + 1), status: 'active', isActive: true
+    })));
+    const { date } = attendanceDay();
+    const nextDay = new Date(Date.now() + 86400000);
+    await LeaveRequest.collection.insertOne({ student: leave, status: 'approved', startDate: new Date(date), endDate: new Date(date) });
+    const app = express().use(express.json()).use('/attendance', attendance).use('/profile', profile);
+    server = await new Promise(resolve => { const listener = app.listen(0, '127.0.0.1', () => resolve(listener)); });
+    const call = async (path, payload, actor = admin, role = 'Admin') => {
+      const response = await fetch('http://127.0.0.1:' + server.address().port + path, {
+        method: payload ? 'POST' : 'GET',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + jwt.sign({ id: String(actor), role }, process.env.JWT_SECRET) },
+        body: payload ? JSON.stringify(payload) : undefined
+      });
+      const body = await response.json();
+      assert.ok(response.status < 500, JSON.stringify(body));
+      return { status: response.status, body };
+    };
+    const mark = (studentId, status, sessionKey = 'prayer_morning') => call('/attendance/mark-session', { studentId, status, sessionKey, date });
+    assert.equal((await mark(sick, 'Sick')).status, 200);
+    assert.equal((await mark(sick, 'Present')).status, 200);
+    assert.equal((await mark(absent, 'Absent')).status, 200);
+    assert.equal((await mark(absent, 'Absent', 'yoga')).status, 200);
+
+    const today = (await call('/attendance/today-status')).body.data;
+    assert.equal(today.lists.leave[0].id, String(leave));
+    assert.equal(today.lists.sick[0].id, String(sick));
+    assert.equal(today.lists.absent.length, 1);
+    assert.equal(today.lists.absent[0].sessions.length, 2);
+    assert.equal((await loadTodayAttendance(nextDay)).lists.sick.length, 1);
+    assert.equal((await loadTodayAttendance(nextDay)).lists.absent.length, 0);
+
+    const path = '/profile/' + sick + '/mark-well';
+    const lastSickMarkedAt = today.lists.sick[0].markedSickAt;
+    assert.equal((await call(path, { lastSickMarkedAt }, teacher, 'Teacher')).status, 403);
+    assert.equal((await call(path, { lastSickMarkedAt: new Date(0).toISOString() })).status, 409);
+    assert.equal((await call(path, { lastSickMarkedAt })).status, 200);
+    assert.equal((await loadTodayAttendance()).lists.sick.length, 0);
+    assert.equal((await DailyAttendance.findOne({ student: sick }).lean()).sessions.prayer_morning.status, 'Present');
+    assert.equal((await mark(sick, 'Sick', 'yoga')).status, 200);
+    assert.equal((await loadTodayAttendance()).lists.sick.length, 1);
+    assert.equal((await loadTodayAttendance(new Date('2027-01-01T20:00:00Z'))).date, '2027-01-02');
+  } finally {
+    if (server) await new Promise(resolve => server.close(resolve));
+    await mongoose.disconnect();
+    await mongo.stop();
+  }
+});

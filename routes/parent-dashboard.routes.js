@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import express from 'express';
 import { auth } from '../middleware/auth.js';
 import { permit } from '../middleware/rbac.js';
@@ -298,14 +299,19 @@ router.get('/transactions', auth, permit(ROLES.PARENT), async (req, res) => {
 router.get('/notes', auth, permit(ROLES.PARENT), async (req, res) => {
   try {
     const parentId = req.user.id;
+    const { studentId } = req.query;
+    if (studentId !== undefined && (typeof studentId !== 'string' || !mongoose.isObjectIdOrHexString(studentId))) {
+      return res.status(400).json({ success: false, message: 'Invalid student reference.' });
+    }
+    const studentFilter = studentId ? { _id: studentId } : {};
 
     // STRICT: Find student ONLY by linkedStudent or guardianEmail (NOT student's own email)
     const parentEmail = req.user.email.toLowerCase().trim();
-    let student = await Student.findOne({ linkedStudent: parentId })
+    let student = await Student.findOne({ ...studentFilter, linkedStudent: parentId })
       .populate('notes.createdBy', 'fullName email');
     
     if (!student) {
-      student = await Student.findOne({ guardianEmail: parentEmail })
+      student = await Student.findOne({ ...studentFilter, guardianEmail: parentEmail, linkedStudent: null })
         .populate('notes.createdBy', 'fullName email');
       if (student) {
         // SECURITY: Verify this is NOT a student's own email

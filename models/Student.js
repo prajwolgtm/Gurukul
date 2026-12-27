@@ -61,7 +61,6 @@ const StudentSchema = new mongoose.Schema({
   },
   motherName: {
     type: String,
-    required: true,
     trim: true
   },
   occupation: {
@@ -195,6 +194,13 @@ const StudentSchema = new mongoose.Schema({
     accountNumber: String,
     ifscCode: String,
     accountHolderName: String
+  },
+
+  // Attendance wellness confirmation, independent of medical check-up notes.
+  attendanceWellness: {
+    resolvedSickMark: Date,
+    markedWellAt: Date,
+    markedWellBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
   },
 
   // Health Information

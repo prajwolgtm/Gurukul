@@ -4,6 +4,7 @@ import Student from '../models/Student.js';
 import AttendanceSession from '../models/AttendanceSession.js';
 import { auth } from '../middleware/auth.js';
 import { permit } from '../middleware/rbac.js';
+import { loadTodayAttendance } from '../utils/todayAttendance.js';
 import { ROLES } from '../utils/roles.js';
 import { generateDailyAttendanceReport } from '../utils/pdfGenerator.js';
 import XLSX from 'xlsx';
@@ -15,6 +16,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const router = express.Router();
+
+router.get('/today-status', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.CARETAKER), async (req, res) => {
+  try {
+    res.json({ success: true, data: await loadTodayAttendance() });
+  } catch (error) {
+    console.error('Today attendance dashboard:', error.message);
+    res.status(500).json({ success: false, message: 'Unable to load attendance for today.' });
+  }
+});
 
 // @route   POST /api/attendance/bulk-initialize
 // @desc    Initialize daily attendance for all students (Hostel Coordinator/Admin/Principal)
@@ -223,11 +233,7 @@ router.post('/bulk-mark-session', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, ROL
         };
       }
       
-      record.sessions[sessionKey].status = status;
-      record.sessions[sessionKey].timeMarked = new Date();
-      record.sessions[sessionKey].markedBy = req.user.id;
-      record.sessions[sessionKey].notes = notes || '';
-      return record.save();
+      return record.markSession(sessionKey, status, req.user.id, notes || '');
     });
     
     await Promise.all(updatePromises);
@@ -313,13 +319,12 @@ router.post('/mark-session', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.CA
       });
     }
     
+    if (!attendanceRecord.sessions?.[sessionKey]?.status) {
+      return res.status(400).json({ success: false, message: 'Invalid attendance session.' });
+    }
+
     // Mark the specific session
-    attendanceRecord.sessions[sessionKey].status = status;
-    attendanceRecord.sessions[sessionKey].timeMarked = new Date();
-    attendanceRecord.sessions[sessionKey].markedBy = req.user.id;
-    attendanceRecord.sessions[sessionKey].notes = notes || '';
-    
-    await attendanceRecord.save();
+    await attendanceRecord.markSession(sessionKey, status, req.user.id, notes || '');
     
     res.json({
       success: true,
@@ -1018,4 +1023,4 @@ router.get('/report/daily/:date/excel', auth, permit(ROLES.ADMIN, ROLES.PRINCIPA
   }
 });
 
-export default router; 
+export default router;

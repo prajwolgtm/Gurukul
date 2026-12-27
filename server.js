@@ -37,6 +37,8 @@ import parentDashboardRoutes from './routes/parent-dashboard.routes.js';
 import academicYearRoutes from './routes/academic-year.routes.js';
 import systemSettingsRoutes from './routes/system-settings.routes.js';
 import dashboardRoutes from './routes/dashboard.routes.js';
+import notificationRoutes from './routes/notifications.routes.js';
+import { startPushWorker } from './utils/pushDelivery.js';
 
 // Load environment variables
 dotenv.config();
@@ -62,7 +64,7 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // Connect to MongoDB
-connectDB();
+connectDB().then(startPushWorker);
 
 // Routes
 app.use('/api/auth', authRoutes);
@@ -98,6 +100,7 @@ app.use('/api/parent-dashboard', parentDashboardRoutes);
 app.use('/api/academic-year', academicYearRoutes);
 app.use('/api/system-settings', systemSettingsRoutes);
 app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/notifications', notificationRoutes);
 
 // Basic health check route
 app.get('/', (req, res) => {
@@ -146,4 +149,4 @@ app.listen(PORT, () => {
   console.log(`🚀 Server is running on port ${PORT}`);
   console.log(`📍 Environment: ${process.env.NODE_ENV || 'development'}`);
   console.log(`🌐 Health check: http://localhost:${PORT}/api/health`);
-}); 
+});

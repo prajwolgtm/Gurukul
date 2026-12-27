@@ -293,7 +293,7 @@ router.post('/students/excel', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL), excel
           presentAddress: studentData.presentAddress || '',
           permanentAddress: studentData.permanentAddress || studentData.presentAddress || '',
           fatherName: studentData.fatherName || 'N/A', // Required field - use default
-          motherName: studentData.motherName || 'N/A', // Required field - use default
+          motherName: studentData.motherName,
           occupation: studentData.occupation || '',
           guardianPhone: studentData.guardianPhone || normalizedTelephone || '0000000000', // Required field - use default
           guardianEmail: studentData.guardianEmail || '',

@@ -50,3 +50,12 @@ You should see:
 🚀 Server is running on port 5000
 ```
 
+## Web Push notifications
+
+The notification inbox works without push credentials. To enable device push, generate one VAPID key pair from the backend checkout with `npx --no-install web-push generate-vapid-keys`, then set these Railway backend variables.
+
+- `WEB_PUSH_PUBLIC_KEY` and `WEB_PUSH_PRIVATE_KEY` from that pair
+- `WEB_PUSH_CONTACT` as a monitored `mailto:` address
+
+Keep the key pair across releases. Staff and parents enable push separately on each device from the Notifications screen. On iPhone and iPad, open Gurukul from its Home Screen icon first. Test with sample accounts in a test environment before enabling push in production.
+

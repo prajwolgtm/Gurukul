@@ -311,7 +311,7 @@ router.post('/', auth, async (req, res) => {
     } = req.body;
 
     // Validate required fields
-    if (!admissionNo || !fullName || !dateOfBirth || !gender || !fatherName || !motherName || !guardianPhone || !department) {
+    if (!admissionNo || !fullName || !dateOfBirth || !gender || !fatherName || !guardianPhone || !department) {
       return res.status(400).json({
         success: false,
         message: 'Missing required fields'
@@ -529,7 +529,7 @@ router.put('/:id', auth, async (req, res) => {
       email: email || student.email,
       address: address || student.address,
       fatherName: fatherName || student.fatherName,
-      motherName: motherName || student.motherName,
+      motherName: motherName !== undefined ? motherName : student.motherName,
       guardianPhone: guardianPhone || student.guardianPhone,
       guardianEmail: guardianEmail !== undefined ? guardianEmail : student.guardianEmail,
       department: department || student.department,
@@ -823,7 +823,7 @@ router.post('/bulk-upload', auth, async (req, res) => {
           email: row.email || row['Email'],
           address: row.address || row['Address'] || row['Present Address'],
           fatherName: row.fatherName || row['Father\'s Name'] || row['Father Name'] || 'N/A',
-          motherName: row.motherName || row['Mother\'s Name'] || row['Mother Name'] || 'N/A',
+          motherName: row.motherName || row['Mother\'s Name'] || row['Mother Name'],
           guardianPhone: guardianPhoneValue,
           guardianEmail: parentEmail ? parentEmail.toString().toLowerCase().trim() : undefined,
           shaakha: shaakha,

@@ -21,6 +21,7 @@
     "nodemailer": "^6.9.13",
     "pdfkit": "^0.17.2",
     "qrcode": "^1.5.4",
+    "web-push": "^3.6.7",
     "xlsx": "^0.18.5"
   },
   "devDependencies": {

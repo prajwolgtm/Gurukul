@@ -10,6 +10,9 @@ import ExamMarks from '../models/ExamMarks.js';
 import ClassAttendance from '../models/ClassAttendance.js';
 import LeaveRequest from '../models/LeaveRequest.js';
 import VisitRequest from '../models/VisitRequest.js';
+import { notifyNote } from '../utils/notifications.js';
+import { staffStudentScope } from '../utils/leaveAccess.js';
+import { loadStudentWellness, WELLNESS_ROLES } from '../utils/todayAttendance.js';
 import { writeStudentProfiles } from '../utils/studentProfilePdf.js';
 
 const router = express.Router();
@@ -290,7 +293,19 @@ router.put('/:studentId/photo', auth, permit(...EXPORT_ROLES), async (req, res) 
   } catch { res.status(400).json({ success: false, message: 'Unable to save photo' }); }
 });
 
-async function loadProfileDocument(student) {
+async function managementNoteScope(user) {
+  if ([ROLES.ADMIN, ROLES.PRINCIPAL].includes(user.role)) return () => true;
+  if (user.role !== ROLES.COORDINATOR) return () => false;
+  const { subDepartments } = await staffStudentScope(user);
+  const assigned = new Set(subDepartments.$in.map(String));
+  return student => student.subDepartments?.some(branch => assigned.has(String(branch?._id || branch)));
+}
+
+const noteIsVisible = (note, role, managementAllowed) => role === ROLES.PARENT
+  ? note.visibility === 'all'
+  : note.visibility !== 'management' || managementAllowed;
+
+async function loadProfileDocument(student, userRole, canSeeManagement) {
     const studentId = String(student._id);
     const [attendanceRecords, sessions, examMarks, classAttendance, leaves, visits] = await Promise.all([
       DailyAttendance.find({ student: studentId }).sort({ attendanceDate: -1 }).limit(30).lean(),
@@ -303,7 +318,7 @@ async function loadProfileDocument(student) {
     return {
       student: formatStudentInfo(student), attendance: buildAttendanceSummary(attendanceRecords, sessions),
       exams: buildExamSummary(examMarks), wallet: buildWalletSummary(student),
-      notes: sanitizeNotes(student.notes || []), healthRecords: student.healthRecords || [],
+      notes: sanitizeNotes((student.notes || []).filter(note => noteIsVisible(note, userRole, canSeeManagement(student)))), healthRecords: student.healthRecords || [],
       classAttendance: classAttendance.map(session => ({ date: session.sessionDate, className: session.subjectClass?.className,
         subject: session.subjectClass?.subject, status: session.attendance.find(a => String(a.student) === studentId)?.status,
         sessionStatus: session.sessionStatus, teacherNotes: session.sessionNotes?.teacherNotes, conductedBy: session.conductedBy?.fullName })),
@@ -315,7 +330,8 @@ router.get('/export/pdf', auth, permit(...EXPORT_ROLES), async (req, res) => {
   try {
     const query = Student.find({}).select('+profilePhoto').populate('department', 'name code')
       .populate('subDepartments', 'name code').populate('batches', 'name code academicYear').sort({ admissionNo: 1 });
-    await writeStudentProfiles(res, query.cursor(), loadProfileDocument, 'all-student-profiles.pdf');
+    const canSeeManagement = await managementNoteScope(req.user);
+    await writeStudentProfiles(res, query.cursor(), student => loadProfileDocument(student, req.user.role, canSeeManagement), 'all-student-profiles.pdf');
   } catch (error) {
     if (!res.headersSent) res.status(500).json({ success: false, message: 'Unable to export profiles' });
     else res.destroy(error);
@@ -327,10 +343,42 @@ router.get('/:studentId/pdf', auth, permit(...EXPORT_ROLES), async (req, res) =>
     const student = await Student.findById(req.params.studentId).select('+profilePhoto').populate('department', 'name code')
       .populate('subDepartments', 'name code').populate('batches', 'name code academicYear');
     if (!student) return res.status(404).json({ success: false, message: 'Student not found' });
-    await writeStudentProfiles(res, [student], loadProfileDocument, 'student-profile.pdf');
+    const canSeeManagement = await managementNoteScope(req.user);
+    await writeStudentProfiles(res, [student], item => loadProfileDocument(item, req.user.role, canSeeManagement), 'student-profile.pdf');
   } catch (error) {
     if (!res.headersSent) res.status(500).json({ success: false, message: 'Unable to export profile' });
     else res.destroy(error);
+  }
+});
+
+router.post('/:studentId/mark-well', auth, permit(...WELLNESS_ROLES), async (req, res) => {
+  try {
+    const { studentId } = req.params;
+    if (!mongoose.isObjectIdOrHexString(studentId)) return res.status(400).json({ success: false, message: 'Invalid student ID.' });
+    const student = await Student.findById(studentId).select('attendanceWellness').lean();
+    if (!student) return res.status(404).json({ success: false, message: 'Student not found.' });
+
+    const wellness = await loadStudentWellness(student);
+    if (!wellness.isSick || wellness.lastSickMarkedAt.toISOString() !== req.body?.lastSickMarkedAt) {
+      return res.status(409).json({ success: false, message: 'The sickness status changed. Refresh the profile before marking well.' });
+    }
+
+    const markedWellAt = new Date();
+    const result = await Student.updateOne({
+      _id: studentId,
+      $or: [
+        { 'attendanceWellness.resolvedSickMark': { $exists: false } },
+        { 'attendanceWellness.resolvedSickMark': { $lt: wellness.lastSickMarkedAt } }
+      ]
+    }, { $set: { attendanceWellness: {
+      resolvedSickMark: wellness.lastSickMarkedAt, markedWellAt, markedWellBy: req.user.id
+    } } });
+    if (!result.matchedCount) return res.status(409).json({ success: false, message: 'This sickness mark has already been resolved.' });
+    const current = { ...student, attendanceWellness: { resolvedSickMark: wellness.lastSickMarkedAt, markedWellAt } };
+    res.json({ success: true, data: await loadStudentWellness(current) });
+  } catch (error) {
+    console.error('Mark student well:', error.message);
+    res.status(500).json({ success: false, message: 'Unable to mark student well.' });
   }
 });
 
@@ -433,7 +481,8 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), async (req, res) =>
 
     const attendance = buildAttendanceSummary(attendanceRecords, sessions);
     const exams = buildExamSummary(examMarks);
-    const notes = sanitizeNotes(student.notes || []);
+    const canSeeManagement = await managementNoteScope(req.user);
+    const notes = sanitizeNotes((student.notes || []).filter(note => noteIsVisible(note, userRole, canSeeManagement(student))));
     const wallet = buildWalletSummary(student);
 
     // Process class attendance
@@ -477,6 +526,7 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), async (req, res) =>
       success: true,
       data: {
         student: formatStudentInfo(student),
+        wellness: WELLNESS_ROLES.includes(userRole) ? await loadStudentWellness(student) : undefined,
         attendance,
         classAttendance: {
           records: classAttendanceData,
@@ -491,7 +541,7 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), async (req, res) =>
         wallet,
         notes: {
           items: notes,
-          total: student.notes?.length || 0,
+          total: notes.length,
           latestUpdate: notes[0]?.createdAt || null
         },
         permissions: {
@@ -681,6 +731,7 @@ router.post('/:studentId/notes', auth, permit(...NOTE_MANAGER_ROLES), async (req
 
     student.notes.unshift(note);
     await student.save();
+    await notifyNote(student, note, 'added', req.user.id);
 
     res.status(201).json({
       success: true,
@@ -859,6 +910,9 @@ router.put('/:studentId/notes/:noteId', auth, permit(...NOTE_MANAGER_ROLES), asy
       });
     }
 
+    if (note.visibility === 'management' && !(await managementNoteScope(req.user))(student)) {
+      return res.status(404).json({ success: false, message: 'Note not found' });
+    }
     if (title !== undefined) note.title = title.trim();
     if (content !== undefined) note.content = content.trim();
     if (category !== undefined && NOTE_CATEGORIES.has(category)) note.category = category;
@@ -866,6 +920,7 @@ router.put('/:studentId/notes/:noteId', auth, permit(...NOTE_MANAGER_ROLES), asy
     note.updatedAt = new Date();
 
     await student.save();
+    await notifyNote(student, note, 'updated', req.user.id);
 
     res.json({
       success: true,

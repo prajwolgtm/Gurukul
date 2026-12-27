@@ -11,6 +11,7 @@ import { ROLES } from '../utils/roles.js';
 import { getAcademicYearFromDate, getAcademicYearDates } from '../utils/academicYear.js';
 import { buildIndiaDateTime, formatIndiaDateTime } from '../utils/indiaTime.js';
 import staffLeaveRouter, { staffVisitRouter } from './staff-leave.routes.js';
+import { notifyRequest } from '../utils/notifications.js';
 import { parentLeaveScope, requestParentContact, staffStudentScope } from '../utils/leaveAccess.js';
 import { parseVisitDetails } from '../utils/visitDetails.js';
 import gateHistoryRouter from './gate-history.routes.js';
@@ -256,6 +257,8 @@ router.post('/leave', auth, permit(ROLES.PARENT), async (req, res) => {
       isUrgent: priority === 'urgent'
     });
 
+    await notifyRequest(leaveRequest, 'leave', 'submitted', req.user.id);
+
     // Populate the response
     await leaveRequest.populate([
       { 
@@ -306,11 +309,17 @@ router.post('/leave', auth, permit(ROLES.PARENT), async (req, res) => {
 // @access  Private
 router.get('/leave', auth, async (req, res) => {
   try {
-    const { status, startDate, endDate, academicYear, page = 1, limit = 10 } = req.query;
+    const { status, startDate, endDate, academicYear, page = 1, limit = 10, requestId } = req.query;
     const userId = req.user.id;
     const userRole = req.user.role;
 
     let query = {};
+    if (requestId !== undefined) {
+      if (typeof requestId !== 'string' || !/^[a-z0-9-]{1,60}$/i.test(requestId)) {
+        return res.status(400).json({ success: false, message: 'Invalid request reference.' });
+      }
+      query.requestId = requestId;
+    }
     let populateFields = [
       { 
         path: 'student', 
@@ -575,6 +584,7 @@ router.put('/leave/:id/reschedule', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, R
     leaveRequest.totalDays = isFullDay ? daysDiff : 0.5;
 
     await leaveRequest.save();
+    await notifyRequest(leaveRequest, 'leave', 'rescheduled', req.user.id);
 
     res.json({
       success: true,
@@ -726,6 +736,8 @@ router.put('/leave/:id/review', auth, async (req, res) => {
         }
       }
     }
+
+    await notifyRequest(updatedRequest, 'leave', updatedRequest.status, req.user.id);
 
     await updatedRequest.populate([
       { path: 'student', select: 'fullName admissionNo' },
@@ -893,6 +905,8 @@ router.post('/visit', auth, permit(ROLES.PARENT), async (req, res) => {
       ...details
     });
 
+    await notifyRequest(visitRequest, 'visit', 'submitted', req.user.id);
+
     // Populate the response
     await visitRequest.populate([
       { path: 'student', select: 'fullName admissionNo' },
@@ -937,11 +951,17 @@ router.post('/visit', auth, permit(ROLES.PARENT), async (req, res) => {
 // @access  Private
 router.get('/visit', auth, async (req, res) => {
   try {
-    const { status, date, academicYear, page = 1, limit = 10 } = req.query;
+    const { status, date, academicYear, page = 1, limit = 10, requestId } = req.query;
     const userId = req.user.id;
     const userRole = req.user.role;
 
     let query = {};
+    if (requestId !== undefined) {
+      if (typeof requestId !== 'string' || !/^[a-z0-9-]{1,60}$/i.test(requestId)) {
+        return res.status(400).json({ success: false, message: 'Invalid request reference.' });
+      }
+      query.requestId = requestId;
+    }
 
     // Filter based on user role
     if (userRole === ROLES.PARENT) {
@@ -1363,6 +1383,8 @@ router.put('/visit/:id/review', auth, async (req, res) => {
       }
     }
 
+    await notifyRequest(updatedRequest, 'visit', updatedRequest.status, req.user.id);
+
     await updatedRequest.populate([
       { path: 'student', select: 'fullName admissionNo' },
       { path: 'requestedBy', select: 'fullName email' },
@@ -1600,6 +1622,7 @@ router.put('/leave/:id/cancel', auth, permit(ROLES.PARENT), async (req, res) => 
     }
 
     await leaveRequest.cancel();
+    await notifyRequest(leaveRequest, 'leave', 'cancelled', req.user.id);
 
     res.json({
       success: true,
@@ -1662,6 +1685,7 @@ router.put('/visit/:id/reschedule', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, R
     visitRequest.status = 'pending'; // Reset to pending after reschedule
 
     await visitRequest.save();
+    await notifyRequest(visitRequest, 'visit', 'rescheduled', req.user.id);
 
     res.json({
       success: true,
@@ -1701,6 +1725,7 @@ router.put('/visit/:id/cancel', auth, permit(ROLES.PARENT), async (req, res) => 
 
     visitRequest.status = 'cancelled';
     await visitRequest.save();
+    await notifyRequest(visitRequest, 'visit', 'cancelled', req.user.id);
 
     res.json({
       success: true,
@@ -2417,4 +2442,4 @@ router.get('/verify-qr/:requestId', auth, permit(...GATE_ROLES), async (req, res
   }
 });
 
-export default router; 
+export default router;

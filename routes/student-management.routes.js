@@ -389,10 +389,10 @@ router.post('/', auth, async (req, res) => {
     } = req.body;
 
     // Validate required fields
-    if (!admissionNo || !fullName || !dateOfBirth || !fatherName || !motherName || !guardianPhone || !department) {
+    if (!admissionNo || !fullName || !dateOfBirth || !fatherName || !guardianPhone || !department) {
       return res.status(400).json({
         success: false,
-        message: 'Required fields: admissionNo, fullName, dateOfBirth, fatherName, motherName, guardianPhone, department'
+        message: 'Required fields: admissionNo, fullName, dateOfBirth, fatherName, guardianPhone, department'
       });
     }
 
