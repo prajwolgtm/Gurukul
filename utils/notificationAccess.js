@@ -96,18 +96,17 @@ export function notificationTitle({ kind, action }) {
   return action === 'submitted' ? 'New ' + label.toLowerCase() + ' request' : label + ' request ' + action;
 }
 
-export async function authorizedPushPreview(notice, user) {
+export async function authorizedPushDetails(notice, user) {
   const context = await loadContext(notice);
   if (!await canReceiveNotification(notice, user, context)) return null;
   const name = context.student?.fullName?.replace(/\s+/gu, ' ').trim();
   const studentName = name && Array.from(name).slice(0, 80).join('');
-  const lateMinutes = context.request?.qrPass?.childReturnLateByMinutes;
-  const lateDetail = notice.action === 'gate_return_blocked' ? ' · Over 30 min late · Office approval required' :
-    ['gate_returned_late', 'gate_returned_overdue'].includes(notice.action) && lateMinutes ? ' · ' + lateMinutes + ' min late' : '';
   return {
     id: String(notice._id),
     title: notificationTitle(notice),
-    body: studentName ? 'Student: ' + studentName + lateDetail : 'Open Gurukul to view details.'
+    studentName,
+    action: notice.action,
+    lateMinutes: context.request?.qrPass?.childReturnLateByMinutes
   };
 }
 

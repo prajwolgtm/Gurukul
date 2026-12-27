@@ -2,7 +2,8 @@ import webPush from 'web-push';
 import Notification from '../models/Notification.js';
 import PushSubscription from '../models/PushSubscription.js';
 import User from '../models/User.js';
-import { authorizedPushPreview } from './notificationAccess.js';
+import { authorizedPushDetails } from './notificationAccess.js';
+import { formatPushPreview, pushText } from './pushLanguage.js';
 
 const allowedHosts = [
   'fcm.googleapis.com', 'updates.push.services.mozilla.com',
@@ -29,12 +30,18 @@ async function sendPush(device, payload, settings, ttl) {
     JSON.stringify(payload), { vapidDetails: settings, timeout: 5000, TTL: ttl, urgency: 'normal' });
 }
 
-export const sendTestPush = (device, settings) => sendPush(device, { test: true }, settings, 60);
+export const sendTestPush = (device, settings) => sendPush(device, {
+  test: true,
+  ...(['hi', 'kn'].includes(device.language) && {
+    title: pushText(device.language, 'Sri Sri Gurukul'),
+    body: pushText(device.language, 'This is a test notification from Gurukul.')
+  })
+}, settings, 60);
 
-async function sendToDevice(device, preview, settings) {
+async function sendToDevice(device, details, settings) {
   if (!isPushEndpoint(device.endpoint)) return;
   try {
-    await sendPush(device, preview, settings, 900);
+    await sendPush(device, formatPushPreview(details, device.language), settings, 900);
   } catch (error) {
     if ([404, 410].includes(error.statusCode)) {
       await PushSubscription.deleteOne({ _id: device._id, updatedAt: device.updatedAt });
@@ -48,10 +55,10 @@ async function sendToDevice(device, preview, settings) {
 async function sendNotice(notice, settings) {
   const owner = await User.findById(notice.recipient).select('role email isActive accountStatus').lean();
   if (!owner) return;
-  const preview = await authorizedPushPreview(notice, owner);
-  if (!preview) return;
+  const details = await authorizedPushDetails(notice, owner);
+  if (!details) return;
   const devices = await PushSubscription.find({ user: notice.recipient, validUntil: { $gt: new Date() } }).lean();
-  const results = await Promise.allSettled(devices.map(device => sendToDevice(device, preview, settings)));
+  const results = await Promise.allSettled(devices.map(device => sendToDevice(device, details, settings)));
   if (results.some(result => result.status === 'rejected')) throw new Error('Push delivery incomplete');
 }
 

@@ -15,7 +15,8 @@ import SubDepartment from '../models/SubDepartment.js';
 import User from '../models/User.js';
 import { notifyRequest, notifyNote } from '../utils/notifications.js';
 import { isPushEndpoint } from '../utils/pushDelivery.js';
-import { authorizedPushPreview } from '../utils/notificationAccess.js';
+import { authorizedPushDetails } from '../utils/notificationAccess.js';
+import { formatPushPreview } from '../utils/pushLanguage.js';
 
 test('notification access, note visibility and device ownership are enforced', async ({ mock }) => {
   const mongo = await MongoMemoryServer.create();
@@ -76,12 +77,16 @@ test('notification access, note visibility and device ownership are enforced', a
     assert.equal((await call(teacher)).status, 403);
     assert.equal((await call(office)).data.unreadCount, 3);
     const leaveAlert = await Notification.findOne({ recipient: admin._id, kind: 'leave' }).lean();
-    assert.deepEqual(await authorizedPushPreview(leaveAlert, admin), {
+    const leaveDetails = await authorizedPushDetails(leaveAlert, admin);
+    assert.deepEqual(formatPushPreview(leaveDetails, 'en'), {
       id: String(leaveAlert._id), title: 'New leave request', body: 'Student: Test Student'
     });
-    assert.equal(await authorizedPushPreview(leaveAlert, otherCoordinator), null);
+    assert.deepEqual(formatPushPreview(leaveDetails, 'kn'), {
+      id: String(leaveAlert._id), title: 'ಹೊಸ ರಜೆ ವಿನಂತಿ', body: 'ವಿದ್ಯಾರ್ಥಿ: Test Student'
+    });
+    assert.equal(await authorizedPushDetails(leaveAlert, otherCoordinator), null);
     const visitAlert = await Notification.findOne({ recipient: parent._id, kind: 'visit' }).lean();
-    assert.equal((await authorizedPushPreview(visitAlert, parent)).title, 'Visit request approved');
+    assert.equal(formatPushPreview(await authorizedPushDetails(visitAlert, parent), 'hi').title, 'मुलाक़ात का अनुरोध स्वीकृत');
     const parentInbox = (await call(parent)).data;
     assert.equal(parentInbox.unreadCount, 1);
     assert.equal(parentInbox.items[0].url, '/parent-dashboard?tab=requests&requestId=VISIT-2026-0001');
@@ -101,12 +106,12 @@ test('notification access, note visibility and device ownership are enforced', a
     assert.equal(visibleNote.url, '/parent-dashboard?tab=notes&studentId=' + student);
     assert.doesNotMatch(JSON.stringify(visibleNote), /Private note fixture/);
     const noteAlert = await Notification.findById(visibleNote.id).lean();
-    assert.deepEqual(await authorizedPushPreview(noteAlert, parent), {
+    assert.deepEqual(formatPushPreview(await authorizedPushDetails(noteAlert, parent), 'en'), {
       id: visibleNote.id, title: 'Student note updated', body: 'Student: Test Student'
     });
     await Student.collection.updateOne({ _id: student }, { $set: { 'notes.0.visibility': 'staff' } });
     assert.equal((await call(parent)).data.items.some(item => item.id === visibleNote.id), false);
-    assert.equal(await authorizedPushPreview(noteAlert, parent), null);
+    assert.equal(await authorizedPushDetails(noteAlert, parent), null);
     await SubDepartment.collection.updateOne({ _id: branch }, { $set: { coordinator: otherCoordinator._id } });
     assert.equal((await call(coordinator)).data.items.length, 0);
 
@@ -125,6 +130,15 @@ test('notification access, note visibility and device ownership are enforced', a
     assert.equal(send.mock.callCount(), 1);
     assert.equal(send.mock.calls[0].arguments[0].endpoint, endpoint);
     assert.deepEqual(JSON.parse(send.mock.calls[0].arguments[1]), { test: true });
+    const kannadaEndpoint = 'https://fcm.googleapis.com/fcm/send/kannada';
+    assert.equal((await call(office, '/subscription', 'PUT', { endpoint: kannadaEndpoint, keys, language: 'kn' })).status, 200);
+    assert.equal((await call(office, '/subscription', 'PUT', { endpoint: kannadaEndpoint, keys })).status, 200);
+    assert.equal((await PushSubscription.findOne({ endpoint: kannadaEndpoint })).language, 'kn');
+    assert.equal((await call(office, '/test', 'POST', { endpoint: kannadaEndpoint })).status, 200);
+    assert.deepEqual(JSON.parse(send.mock.calls[1].arguments[1]), {
+      test: true, title: 'ಶ್ರೀ ಶ್ರೀ ಗುರುಕುಲ', body: 'ಇದು ಗುರುಕುಲದ ಪರೀಕ್ಷಾ ಅಧಿಸೂಚನೆ.'
+    });
+    await call(office, '/subscription', 'DELETE', { endpoint: kannadaEndpoint });
     assert.equal((await call(principal, '/subscription', 'PUT', {
       endpoint, keys: { ...keys, auth: Buffer.alloc(16, 1).toString('base64url') }
     })).status, 409);

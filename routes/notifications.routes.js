@@ -50,7 +50,7 @@ function validKey(str, length) {
 }
 
 router.put('/subscription', safeRoute(async (req, res) => {
-  const { endpoint, keys } = req.body || {};
+  const { endpoint, keys, language } = req.body || {};
   if (!pushSettings()) return res.status(503).json({ success: false, message: 'Push notifications are not configured.' });
   if (!isPushEndpoint(endpoint) || !validKey(keys?.p256dh, 65) || !validKey(keys?.auth, 16)) {
     return res.status(400).json({ success: false, message: 'This browser’s push subscription is unsupported or invalid.' });
@@ -62,7 +62,7 @@ router.put('/subscription', safeRoute(async (req, res) => {
   try {
     await PushSubscription.updateOne({
       endpoint, 'keys.p256dh': keys.p256dh, 'keys.auth': keys.auth
-    }, { $set: { user: req.user.id, validUntil } }, { upsert: true });
+    }, { $set: { user: req.user.id, validUntil, ...(['en', 'hi', 'kn'].includes(language) && { language }) } }, { upsert: true });
   } catch (error) {
     if (error.code !== 11000) throw error;
     return res.status(409).json({ success: false, message: 'This subscription changed. Re-enable push on this device.' });

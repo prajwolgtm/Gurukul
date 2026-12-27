@@ -8,6 +8,7 @@ const subscription = new mongoose.Schema({
     auth: { type: String, required: true }
   },
   validUntil: { type: Date, required: true },
+  language: { type: String, enum: ['en', 'hi', 'kn'], default: 'en' },
   lastTestAt: Date
 }, { timestamps: true });
 
