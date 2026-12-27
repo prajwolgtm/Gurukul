@@ -571,7 +571,7 @@ router.get('/:id', auth, async (req, res) => {
         isActive: true,
         status: 'active'
       })
-        .select('admissionNo fullName department subDepartments batches status')
+        .select(getStudentSelectFields)
         .populate('department', 'name code')
         .populate('subDepartments', 'name code')
         .populate('batches', 'name code academicYear')
@@ -586,7 +586,7 @@ router.get('/:id', auth, async (req, res) => {
         isActive: true,
         status: 'active'
       })
-        .select('admissionNo fullName department subDepartments batches')
+        .select(getStudentSelectFields)
         .populate('department', 'name code')
         .populate('subDepartments', 'name code')
         .populate('batches', 'name code academicYear')
@@ -639,7 +639,7 @@ router.get('/:id', auth, async (req, res) => {
       }
 
       eligibleStudents = await Student.find(studentQuery)
-        .select('admissionNo fullName department subDepartments batches')
+        .select(getStudentSelectFields)
         .populate('department', 'name code')
         .populate('subDepartments', 'name code')
         .populate('batches', 'name code academicYear')
