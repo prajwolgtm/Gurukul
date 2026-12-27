@@ -198,6 +198,11 @@ const ExamSchema = new mongoose.Schema({
     type: String,
     trim: true
   },
+  remarks: {
+    type: String,
+    trim: true,
+    select: false
+  },
   venue: {
     type: String,
     trim: true

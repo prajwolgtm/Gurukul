@@ -16,6 +16,7 @@ import { getCurrentAcademicYear, getAcademicYearFromDate } from '../utils/academ
 import { buildExamSubjectsWithTeachers } from '../utils/subjectAccess.js';
 
 const router = express.Router();
+const examRemarksRoles = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR, ROLES.HOD, ROLES.TEACHER];
 
 const toArray = (value) => {
   if (!value) return [];
@@ -396,6 +397,7 @@ router.get('/', auth, async (req, res) => {
     // Fetch all exams that match non-year filters
     console.log('📋 Exam query:', JSON.stringify(query));
     const examsRaw = await Exam.find(query)
+      .select(examRemarksRoles.includes(req.user.role) ? '+remarks' : '-remarks')
       .populate('targetDepartment', 'name code')
       .populate('targetDepartments', 'name code')
       .populate('targetSubDepartments', 'name code')
@@ -524,6 +526,7 @@ router.get('/', auth, async (req, res) => {
 router.get('/:id', auth, async (req, res) => {
   try {
     const exam = await Exam.findById(req.params.id)
+      .select(examRemarksRoles.includes(req.user.role) ? '+remarks' : '-remarks')
       .populate('targetDepartment', 'name code')
       .populate('targetDepartments', 'name code')
       .populate('targetSubDepartments', 'name code')
@@ -684,8 +687,6 @@ router.post('/', auth, async (req, res) => {
         message: 'Parents cannot create exams'
       });
     }
-
-    console.log('📝 Creating exam with data:', JSON.stringify(req.body, null, 2));
 
     const {
       title, name, description, examScope, selectionType, department, departments, targetDepartments, subDepartments, batches,
@@ -910,8 +911,6 @@ router.put('/:id', auth, async (req, res) => {
       });
     }
 
-    console.log('📝 Updating exam with data:', JSON.stringify(req.body, null, 2));
-
     const {
       title, name, description, examScope, selectionType, department, targetDepartment, subDepartments, batches,
       customStudents, subjects, examDate, startTime, endTime, duration, examType,
@@ -971,7 +970,7 @@ router.put('/:id', auth, async (req, res) => {
       examType,
       instructions,
       venue,
-      remarks,
+      ...(remarks !== undefined && { remarks }),
       invigilators: accessTeachers !== undefined || invigilators !== undefined
         ? toArray(accessTeachers || invigilators)
         : existingExam.invigilators,
