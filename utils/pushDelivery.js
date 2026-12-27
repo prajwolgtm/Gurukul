@@ -2,7 +2,7 @@ import webPush from 'web-push';
 import Notification from '../models/Notification.js';
 import PushSubscription from '../models/PushSubscription.js';
 import User from '../models/User.js';
-import { canReceiveNotification } from './notificationAccess.js';
+import { authorizedPushPreview } from './notificationAccess.js';
 
 const allowedHosts = [
   'fcm.googleapis.com', 'updates.push.services.mozilla.com',
@@ -31,10 +31,10 @@ async function sendPush(device, payload, settings, ttl) {
 
 export const sendTestPush = (device, settings) => sendPush(device, { test: true }, settings, 60);
 
-async function sendToDevice(device, notice, settings) {
+async function sendToDevice(device, preview, settings) {
   if (!isPushEndpoint(device.endpoint)) return;
   try {
-    await sendPush(device, { id: String(notice._id) }, settings, 900);
+    await sendPush(device, preview, settings, 900);
   } catch (error) {
     if ([404, 410].includes(error.statusCode)) {
       await PushSubscription.deleteOne({ _id: device._id, updatedAt: device.updatedAt });
@@ -47,9 +47,11 @@ async function sendToDevice(device, notice, settings) {
 
 async function sendNotice(notice, settings) {
   const owner = await User.findById(notice.recipient).select('role email isActive accountStatus').lean();
-  if (!owner || ['suspended', 'rejected'].includes(owner.accountStatus) || !await canReceiveNotification(notice, owner)) return;
+  if (!owner) return;
+  const preview = await authorizedPushPreview(notice, owner);
+  if (!preview) return;
   const devices = await PushSubscription.find({ user: notice.recipient, validUntil: { $gt: new Date() } }).lean();
-  const results = await Promise.allSettled(devices.map(device => sendToDevice(device, notice, settings)));
+  const results = await Promise.allSettled(devices.map(device => sendToDevice(device, preview, settings)));
   if (results.some(result => result.status === 'rejected')) throw new Error('Push delivery incomplete');
 }
 

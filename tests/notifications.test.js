@@ -15,6 +15,7 @@ import SubDepartment from '../models/SubDepartment.js';
 import User from '../models/User.js';
 import { notifyRequest, notifyNote } from '../utils/notifications.js';
 import { isPushEndpoint } from '../utils/pushDelivery.js';
+import { authorizedPushPreview } from '../utils/notificationAccess.js';
 
 test('notification access, note visibility and device ownership are enforced', async ({ mock }) => {
   const mongo = await MongoMemoryServer.create();
@@ -38,9 +39,12 @@ test('notification access, note visibility and device ownership are enforced', a
     const branch = id(), student = id(), note = id();
     await SubDepartment.collection.insertOne({ _id: branch, coordinator: coordinator._id });
     const noteRow = { _id: note, visibility: 'management', content: 'Private note fixture', updatedAt: new Date() };
-    await Student.collection.insertOne({ _id: student, linkedStudent: parent._id, subDepartments: [branch], notes: [noteRow] });
+    await Student.collection.insertOne({
+      _id: student, fullName: 'Test Student', linkedStudent: parent._id, subDepartments: [branch], notes: [noteRow]
+    });
     const leave = {
-      _id: id(), requestId: 'LEAVE-2026-0001', student, requestedBy: parent._id, createdAt: new Date()
+      _id: id(), requestId: 'LEAVE-2026-0001', student, requestedBy: parent._id, createdAt: new Date(),
+      reason: 'Private request reason'
     };
     const visit = { ...leave, _id: id(), requestId: 'VISIT-2026-0001' };
     await LeaveRequest.collection.insertOne(leave);
@@ -70,6 +74,13 @@ test('notification access, note visibility and device ownership are enforced', a
     assert.equal((await call(coordinator)).data.unreadCount, 3);
     assert.equal((await call(unrelatedParent)).data.unreadCount, 0);
     assert.equal((await call(teacher)).status, 403);
+    const leaveAlert = await Notification.findOne({ recipient: admin._id, kind: 'leave' }).lean();
+    assert.deepEqual(await authorizedPushPreview(leaveAlert, admin), {
+      id: String(leaveAlert._id), title: 'New leave request', body: 'Student: Test Student'
+    });
+    assert.equal(await authorizedPushPreview(leaveAlert, otherCoordinator), null);
+    const visitAlert = await Notification.findOne({ recipient: parent._id, kind: 'visit' }).lean();
+    assert.equal((await authorizedPushPreview(visitAlert, parent)).title, 'Visit request approved');
     const parentInbox = (await call(parent)).data;
     assert.equal(parentInbox.unreadCount, 1);
     assert.equal(parentInbox.items[0].url, '/parent-dashboard?tab=requests&requestId=VISIT-2026-0001');
@@ -87,8 +98,13 @@ test('notification access, note visibility and device ownership are enforced', a
     const visibleNote = (await call(parent)).data.items.find(item => item.title === 'Student note updated');
     assert.equal(visibleNote.url, '/parent-dashboard?tab=notes&studentId=' + student);
     assert.doesNotMatch(JSON.stringify(visibleNote), /Private note fixture/);
+    const noteAlert = await Notification.findById(visibleNote.id).lean();
+    assert.deepEqual(await authorizedPushPreview(noteAlert, parent), {
+      id: visibleNote.id, title: 'Student note updated', body: 'Student: Test Student'
+    });
     await Student.collection.updateOne({ _id: student }, { $set: { 'notes.0.visibility': 'staff' } });
     assert.equal((await call(parent)).data.items.some(item => item.id === visibleNote.id), false);
+    assert.equal(await authorizedPushPreview(noteAlert, parent), null);
     await SubDepartment.collection.updateOne({ _id: branch }, { $set: { coordinator: otherCoordinator._id } });
     assert.equal((await call(coordinator)).data.items.length, 0);
 

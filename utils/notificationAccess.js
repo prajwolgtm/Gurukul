@@ -20,7 +20,7 @@ const parentIsLinked = (student, user) => {
 async function loadContext(notification) {
   if (notification.kind === 'note') {
     const student = await Student.findOne({ _id: notification.studentId, 'notes._id': notification.subjectId })
-      .select('linkedStudent guardianEmail email subDepartments notes.$').lean();
+      .select('fullName linkedStudent guardianEmail email subDepartments notes.$').lean();
     const note = student?.notes?.[0];
     return note ? { student, note } : null;
   }
@@ -29,7 +29,7 @@ async function loadContext(notification) {
     .select('requestId student requestedBy onBehalfOfParent personToMeet').lean();
   if (!request) return null;
   const student = request.student && await Student.findById(request.student)
-    .select('linkedStudent guardianEmail email subDepartments').lean();
+    .select('fullName linkedStudent guardianEmail email subDepartments').lean();
   return { student, request };
 }
 
@@ -82,6 +82,18 @@ export function notificationTitle({ kind, action }) {
   if (kind === 'note') return action === 'added' ? 'New student note' : 'Student note updated';
   const label = kind === 'leave' ? 'Leave' : 'Visit';
   return action === 'submitted' ? 'New ' + label.toLowerCase() + ' request' : label + ' request ' + action;
+}
+
+export async function authorizedPushPreview(notice, user) {
+  const context = await loadContext(notice);
+  if (!await canReceiveNotification(notice, user, context)) return null;
+  const name = context.student?.fullName?.replace(/\s+/gu, ' ').trim();
+  const studentName = name && Array.from(name).slice(0, 80).join('');
+  return {
+    id: String(notice._id),
+    title: notificationTitle(notice),
+    body: studentName ? 'Student: ' + studentName : 'Open Gurukul to view details.'
+  };
 }
 
 export async function notificationFeed(records, user) {
