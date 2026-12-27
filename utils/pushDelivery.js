@@ -24,12 +24,17 @@ export function pushSettings() {
   return publicKey && privateKey && subject ? { publicKey, privateKey, subject } : null;
 }
 
+async function sendPush(device, payload, settings, ttl) {
+  return webPush.sendNotification({ endpoint: device.endpoint, keys: device.keys },
+    JSON.stringify(payload), { vapidDetails: settings, timeout: 5000, TTL: ttl, urgency: 'normal' });
+}
+
+export const sendTestPush = (device, settings) => sendPush(device, { test: true }, settings, 60);
+
 async function sendToDevice(device, notice, settings) {
   if (!isPushEndpoint(device.endpoint)) return;
   try {
-    await webPush.sendNotification({ endpoint: device.endpoint, keys: device.keys },
-      JSON.stringify({ id: String(notice._id) }),
-      { vapidDetails: settings, timeout: 5000, TTL: 900, urgency: 'normal' });
+    await sendPush(device, { id: String(notice._id) }, settings, 900);
   } catch (error) {
     if ([404, 410].includes(error.statusCode)) {
       await PushSubscription.deleteOne({ _id: device._id, updatedAt: device.updatedAt });

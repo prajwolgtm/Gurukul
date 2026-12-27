@@ -4,6 +4,7 @@ import express from 'express';
 import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
+import webPush from 'web-push';
 import router from '../routes/notifications.routes.js';
 import Notification from '../models/Notification.js';
 import PushSubscription from '../models/PushSubscription.js';
@@ -15,7 +16,7 @@ import User from '../models/User.js';
 import { notifyRequest, notifyNote } from '../utils/notifications.js';
 import { isPushEndpoint } from '../utils/pushDelivery.js';
 
-test('notification recipients respect coordinator assignment, parent linkage and current note visibility', async () => {
+test('notification access, note visibility and device ownership are enforced', async ({ mock }) => {
   const mongo = await MongoMemoryServer.create();
   let server;
   try {
@@ -94,6 +95,14 @@ test('notification recipients respect coordinator assignment, parent linkage and
     const keys = { p256dh: Buffer.alloc(65).toString('base64url'), auth: Buffer.alloc(16).toString('base64url') };
     const endpoint = 'https://fcm.googleapis.com/fcm/send/sample';
     assert.equal((await call(admin, '/subscription', 'PUT', { endpoint, keys })).status, 200);
+    const send = mock.method(webPush, 'sendNotification', async () => ({ statusCode: 201 }));
+    assert.equal((await call(principal, '/test', 'POST', { endpoint })).status, 404);
+    assert.equal((await call(admin, '/test', 'POST', { endpoint: 'https://127.0.0.1/private' })).status, 400);
+    assert.equal((await call(admin, '/test', 'POST', { endpoint })).status, 200);
+    assert.equal((await call(admin, '/test', 'POST', { endpoint })).status, 429);
+    assert.equal(send.mock.callCount(), 1);
+    assert.equal(send.mock.calls[0].arguments[0].endpoint, endpoint);
+    assert.deepEqual(JSON.parse(send.mock.calls[0].arguments[1]), { test: true });
     assert.equal((await call(principal, '/subscription', 'PUT', {
       endpoint, keys: { ...keys, auth: Buffer.alloc(16, 1).toString('base64url') }
     })).status, 409);

@@ -7,7 +7,8 @@ const subscription = new mongoose.Schema({
     p256dh: { type: String, required: true },
     auth: { type: String, required: true }
   },
-  validUntil: { type: Date, required: true }
+  validUntil: { type: Date, required: true },
+  lastTestAt: Date
 }, { timestamps: true });
 
 subscription.index({ validUntil: 1 }, { expireAfterSeconds: 0 });

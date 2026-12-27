@@ -5,7 +5,7 @@ import PushSubscription from '../models/PushSubscription.js';
 import { auth } from '../middleware/auth.js';
 import { permit } from '../middleware/rbac.js';
 import { NOTIFICATION_ROLES, notificationFeed, validNoticeId } from '../utils/notificationAccess.js';
-import { isPushEndpoint, pushSettings } from '../utils/pushDelivery.js';
+import { isPushEndpoint, pushSettings, sendTestPush } from '../utils/pushDelivery.js';
 
 const router = express.Router();
 router.use(auth, permit(...NOTIFICATION_ROLES));
@@ -73,6 +73,33 @@ router.put('/subscription', safeRoute(async (req, res) => {
 router.delete('/subscription', safeRoute(async (req, res) => {
   if (!isPushEndpoint(req.body?.endpoint)) return res.status(400).json({ success: false, message: 'Invalid push subscription.' });
   await PushSubscription.deleteOne({ user: req.user.id, endpoint: req.body.endpoint });
+  res.json({ success: true });
+}));
+
+router.post('/test', safeRoute(async (req, res) => {
+  const settings = pushSettings();
+  if (!settings) return res.status(503).json({ success: false, message: 'Push notifications are not configured.' });
+  const endpoint = req.body?.endpoint;
+  if (!isPushEndpoint(endpoint)) return res.status(400).json({ success: false, message: 'Invalid push subscription.' });
+  const now = new Date();
+  const filter = { user: req.user.id, endpoint, validUntil: { $gt: now } };
+  const device = await PushSubscription.findOneAndUpdate({
+    ...filter, $or: [{ lastTestAt: null }, { lastTestAt: { $lte: new Date(now - 60_000) } }]
+  }, { $set: { lastTestAt: now } }, { new: true }).lean();
+  if (!device) {
+    if (await PushSubscription.exists(filter)) {
+      return res.status(429).json({ success: false, message: 'Wait one minute before sending another test.' });
+    }
+    return res.status(404).json({ success: false, message: 'Enable push on this device before sending a test.' });
+  }
+  try {
+    await sendTestPush(device, settings);
+  } catch (error) {
+    if ([404, 410].includes(error.statusCode)) {
+      return res.status(410).json({ success: false, message: 'This device subscription expired. Disable push and enable it again.' });
+    }
+    return res.status(502).json({ success: false, message: 'The push provider could not accept the test. Try again in a minute.' });
+  }
   res.json({ success: true });
 }));
 
