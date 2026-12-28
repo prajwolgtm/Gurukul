@@ -7,7 +7,7 @@ import ClassAttendance from '../models/ClassAttendance.js';
 import Student from '../models/Student.js';
 import mongoose from 'mongoose';
 
-import { requireAssignedStudent } from '../utils/teacherStudentScope.js';
+import { assignedClassFilter, requireAssignedStudent, teacherRosterSet, inTeacherRoster, limitAttendanceToRoster } from '../utils/teacherStudentScope.js';
 
 const router = express.Router();
 
@@ -91,6 +91,16 @@ router.post('/mark', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROL
       }
     }
 
+    const roster = req.user.role === ROLES.TEACHER ? await teacherRosterSet(req.user.id) : null;
+    const activeStudents = subjectClass.students.filter(entry => entry.student && (!entry.status || entry.status === 'active'));
+    const submittedIds = new Set((Array.isArray(attendanceData) ? attendanceData : []).map(row => String(row?.studentId || row?._id)));
+    const studentsToMark = roster
+      ? activeStudents.filter(entry => inTeacherRoster(entry, roster) && inTeacherRoster(entry, submittedIds))
+      : activeStudents;
+    if (roster && (attendanceType !== 'normal' || studentsToMark.length !== submittedIds.size)) {
+      return res.status(403).json({ success: false, message: 'You can only mark attendance for students assigned to you in this class.' });
+    }
+
     // Check if attendance already exists for this date
     const attendanceDate = new Date(date);
     attendanceDate.setHours(0, 0, 0, 0);
@@ -114,6 +124,9 @@ router.post('/mark', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROL
 
     // If attendance exists, update it instead of creating new one
     if (existingAttendance) {
+      if (roster && ['teacher-leave', 'holiday'].includes(existingAttendance.sessionStatus)) {
+        return res.status(409).json({ success: false, message: 'Attendance cannot be marked for this session.' });
+      }
       // Update existing attendance record
       existingAttendance.sessionStatus = attendanceType === 'normal' ? 'completed' :
                                          attendanceType === 'teacher-leave' ? 'teacher-leave' : 'holiday';
@@ -127,22 +140,31 @@ router.post('/mark', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROL
                      attendanceType === 'school-holiday' ? 'School holiday' : null
       };
       
-      existingAttendance.sessionNotes = {
-        teacherNotes: teacherNotes || existingAttendance.sessionNotes?.teacherNotes || ''
-      };
+      if (!roster) {
+        existingAttendance.sessionNotes = {
+          teacherNotes: teacherNotes || existingAttendance.sessionNotes?.teacherNotes || ''
+        };
+      }
       
       existingAttendance.lastModifiedBy = req.user.id;
       
       // Update attendance records if normal type
-      if (attendanceType === 'normal' && attendanceData && Array.isArray(attendanceData)) {
-        // Get all active students from class
-        const activeStudents = subjectClass.students.filter(s => s.status === 'active' || !s.status);
-        console.log(`👥 Active students in class: ${activeStudents.length}`);
-        
-        // Build new attendance array - completely replace it
+      if (roster) {
+        for (const row of attendanceData) {
+          const studentId = row.studentId || row._id;
+          const entry = existingAttendance.attendance.find(item => String(item.student) === String(studentId));
+          if (entry) {
+            entry.status = row.status;
+            entry.markedAt = new Date();
+            entry.markedBy = req.user.id;
+          } else {
+            existingAttendance.attendance.push({ student: studentId, status: row.status, markedAt: new Date(), markedBy: req.user.id });
+          }
+        }
+      } else if (attendanceType === 'normal') {
         const updatedAttendance = [];
-        
-        activeStudents.forEach(classStudent => {
+
+        studentsToMark.forEach(classStudent => {
           const studentId = classStudent.student?._id || classStudent.student;
           // Find matching attendance data from request
           const studentAttendance = attendanceData.find(a => 
@@ -224,7 +246,7 @@ router.post('/mark', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROL
         success: true,
         message: `Attendance updated successfully as ${attendanceType}`,
         data: {
-          attendance: updatedAttendanceDoc,
+          attendance: limitAttendanceToRoster(updatedAttendanceDoc, roster),
           classConducted: attendanceType === 'normal',
           isUpdate: true
         }
@@ -246,11 +268,7 @@ router.post('/mark', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROL
     // Prepare attendance records (only for normal attendance)
     let attendanceRecords = [];
     if (attendanceType === 'normal') {
-      // Get all active students from class
-      const activeStudents = subjectClass.students.filter(s => s.status === 'active' || !s.status);
-      
-      // Create attendance records
-      attendanceRecords = activeStudents.map(classStudent => {
+      attendanceRecords = studentsToMark.map(classStudent => {
         const studentId = classStudent.student?._id || classStudent.student;
         // Find matching attendance data
         const studentAttendance = attendanceData.find(a => 
@@ -356,7 +374,7 @@ router.post('/mark', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROL
       success: true,
       message: `Attendance marked successfully as ${attendanceType}`,
       data: {
-        attendance: attendanceSession,
+        attendance: limitAttendanceToRoster(attendanceSession, roster),
         classConducted: attendanceType === 'normal'
       }
     });
@@ -456,6 +474,7 @@ router.get('/class/:classId', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINC
     console.log(`📊 Query:`, JSON.stringify(query, null, 2));
     
     const attendanceRecords = await ClassAttendance.paginate(query, options);
+    const roster = req.user.role === ROLES.TEACHER ? await teacherRosterSet(req.user.id) : null;
     
     console.log(`📊 Found ${attendanceRecords.docs?.length || 0} attendance records`);
     if (attendanceRecords.docs && attendanceRecords.docs.length > 0) {
@@ -488,7 +507,7 @@ router.get('/class/:classId', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINC
     res.json({
       success: true,
       data: {
-        attendance: attendanceRecords.docs,
+        attendance: attendanceRecords.docs.map(record => limitAttendanceToRoster(record, roster)),
         pagination: {
           currentPage: attendanceRecords.page,
           totalPages: attendanceRecords.totalPages,
@@ -525,7 +544,13 @@ router.get('/student/:studentId', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.P
       isDeleted: false
     };
 
-    if (classId) {
+    const isTeacher = req.user.role === ROLES.TEACHER;
+    if (isTeacher) {
+      const classIds = await SubjectClass.distinct('_id', {
+        ...assignedClassFilter(req.user.id), isDeleted: false, ...(classId && { _id: classId })
+      });
+      query.subjectClass = { $in: classIds };
+    } else if (classId) {
       query.subjectClass = classId;
     }
 
@@ -577,10 +602,11 @@ router.get('/student/:studentId', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.P
       ? Math.round((presentCount / totalNormalClasses) * 100) 
       : 0;
 
+    const roster = isTeacher ? new Set([req.params.studentId]) : null;
     res.json({
       success: true,
       data: {
-        attendance: attendanceRecords,
+        attendance: attendanceRecords.map(record => limitAttendanceToRoster(record, roster)),
         statistics: {
           totalClasses: totalNormalClasses,
           present: presentCount,
@@ -639,7 +665,7 @@ router.put('/:attendanceId', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCI
       const isClassTeacher = classTeacherId?.toString() === req.user.id.toString();
       const isAdditionalTeacher = subjectClass.additionalTeachers?.some(t => {
         const teacherId = t.teacher?._id?.toString() || t.teacher?.toString() || t.teacher;
-        return teacherId?.toString() === req.user.id.toString();
+        return teacherId?.toString() === req.user.id.toString() && t.permissions?.canTakeAttendance !== false;
       });
       
       if (!isClassTeacher && !isAdditionalTeacher) {
@@ -647,6 +673,21 @@ router.put('/:attendanceId', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCI
           success: false,
           message: 'Access denied'
         });
+      }
+    }
+
+    const roster = req.user.role === ROLES.TEACHER ? await teacherRosterSet(req.user.id) : null;
+    if (roster) {
+      const enrolled = new Set(subjectClass.students
+        .filter(entry => !entry.status || entry.status === 'active')
+        .map(entry => String(entry.student)));
+      if (attendanceType !== 'normal' || attendanceRecord.isDeleted || subjectClass.isDeleted
+        || !Array.isArray(attendanceData) || attendanceData.length === 0
+        || attendanceData.some(row => !roster.has(String(row?.studentId)) || !enrolled.has(String(row?.studentId)))) {
+        return res.status(403).json({ success: false, message: 'You can only mark attendance for students assigned to you in this class.' });
+      }
+      if (['teacher-leave', 'holiday'].includes(attendanceRecord.sessionStatus)) {
+        return res.status(409).json({ success: false, message: 'Attendance cannot be marked for this session.' });
       }
     }
 
@@ -662,7 +703,7 @@ router.put('/:attendanceId', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCI
       };
     }
 
-    if (teacherNotes !== undefined) {
+    if (!roster && teacherNotes !== undefined) {
       attendanceRecord.sessionNotes = attendanceRecord.sessionNotes || {};
       attendanceRecord.sessionNotes.teacherNotes = teacherNotes;
     }
@@ -692,7 +733,7 @@ router.put('/:attendanceId', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCI
     res.json({
       success: true,
       message: 'Attendance updated successfully',
-      data: { attendance: attendanceRecord }
+      data: { attendance: limitAttendanceToRoster(attendanceRecord, roster) }
     });
   } catch (error) {
     console.error('Error updating attendance:', error);

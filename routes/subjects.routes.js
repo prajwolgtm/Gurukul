@@ -1,4 +1,5 @@
 import express from 'express';
+import { assignedClassFilter } from '../utils/teacherStudentScope.js';
 import Subject from '../models/Subject.js';
 import Department from '../models/Department.js';
 import SubDepartment from '../models/SubDepartment.js';
@@ -9,6 +10,10 @@ import { permit } from '../middleware/rbac.js';
 import { ROLES, FULL_ACCESS_ROLES, CLASS_MANAGERS } from '../utils/roles.js';
 
 const router = express.Router();
+
+const restrictLinkedClasses = (query, user) => user.role === ROLES.TEACHER
+  ? query.populate({ path: 'classes', select: 'className subject', match: { ...assignedClassFilter(user.id), isDeleted: false } })
+  : query;
 
 // ==================== SUBJECT MANAGEMENT ROUTES ====================
 
@@ -40,19 +45,14 @@ router.get('/', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, RO
     if (departmentId) filter.departments = departmentId;
     if (batchId) filter.batches = batchId;
     
-    // Handle teacher filtering
-    if (teacherId) {
-      // If teacherId is provided, filter by that teacher
-      filter['teachers.teacher'] = teacherId;
-    } else if (req.user.role === ROLES.TEACHER) {
-      // For teachers, only show subjects they're assigned to
+    if (req.user.role === ROLES.TEACHER) {
       filter['teachers.teacher'] = req.user.id;
-    }
-    // For admins/coordinators/principals/hod, show all subjects (no teacher filter)
-    
+      filter.isActive = true;
+    } else if (teacherId) filter['teachers.teacher'] = teacherId;
+
     const skip = (parseInt(page) - 1) * parseInt(limit);
     
-    const subjects = await Subject.find(filter)
+    const subjects = await restrictLinkedClasses(Subject.find(filter), req.user)
       .populate('departments', 'name code')
       .populate('subDepartments', 'name code')
       .populate('batches', 'name code academicYear')
@@ -89,12 +89,11 @@ router.get('/', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, RO
 // @access  Private (Teachers, Coordinators, Principals, Admins)
 router.get('/:id', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.HOD, ROLES.TEACHER), async (req, res) => {
   try {
-    const subject = await Subject.findById(req.params.id)
+    const subject = await restrictLinkedClasses(Subject.findById(req.params.id), req.user)
       .populate('departments', 'name code description')
       .populate('subDepartments', 'name code description')
       .populate('batches', 'name code academicYear currentSemester')
       .populate('teachers.teacher', 'fullName email phone employeeId')
-      .populate('prerequisites', 'name code')
       .populate('createdBy', 'fullName email')
       .populate('updatedBy', 'fullName email');
     
@@ -107,7 +106,7 @@ router.get('/:id', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL,
     
     // Check if teacher has access to this subject
     if (req.user.role === ROLES.TEACHER) {
-      const hasAccess = subject.teachers.some(t => t.teacher._id.toString() === req.user.id);
+      const hasAccess = subject.isActive && subject.teachers.some(t => String(t.teacher?._id || t.teacher) === String(req.user.id));
       if (!hasAccess) {
         return res.status(403).json({
           success: false,
@@ -423,12 +422,11 @@ router.get('/batch/:batchId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES
   try {
     const { academicYear, semester } = req.query;
     
-    const subjects = await Subject.getSubjectsForBatch(
-      req.params.batchId,
-      academicYear,
-      semester ? parseInt(semester) : undefined
-    );
-    
+    const filter = { batches: req.params.batchId, isActive: true };
+    if (academicYear) filter.academicYear = academicYear;
+    if (semester) filter.semester = parseInt(semester);
+    if (req.user.role === ROLES.TEACHER) filter['teachers.teacher'] = req.user.id;
+    const subjects = await restrictLinkedClasses(Subject.find(filter), req.user).sort({ name: 1 });
     res.json({
       success: true,
       message: `Found ${subjects.length} subjects for batch`,
@@ -458,11 +456,10 @@ router.get('/teacher/:teacherId', auth, async (req, res) => {
     
     const { academicYear, semester } = req.query;
     
-    const subjects = await Subject.getSubjectsByTeacher(
-      req.params.teacherId,
-      academicYear,
-      semester ? parseInt(semester) : undefined
-    );
+    const filter = { 'teachers.teacher': req.params.teacherId, isActive: true };
+    if (academicYear) filter.academicYear = academicYear;
+    if (semester) filter.semester = parseInt(semester);
+    const subjects = await restrictLinkedClasses(Subject.find(filter), req.user).sort({ name: 1 });
     
     res.json({
       success: true,

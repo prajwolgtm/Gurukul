@@ -17,6 +17,8 @@ import { buildExamSubjectsWithTeachers } from '../utils/subjectAccess.js';
 
 import { toArray, buildExamStudentQuery, getStudentSelectFields, resolveCustomStudentIds } from '../utils/studentAudience.js';
 
+import { assignedClassFilter, teacherStudentIds } from '../utils/teacherStudentScope.js';
+
 const router = express.Router();
 const examRemarksRoles = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR, ROLES.HOD, ROLES.TEACHER];
 
@@ -31,12 +33,17 @@ router.get('/subjects', auth, async (req, res) => {
     
     // By default, only return active subjects for dropdowns
     // But if includeInactive is true, return all subjects (for management view)
-    const query = includeInactive === 'true' ? {} : { isActive: true };
+    const isTeacher = req.user.role === ROLES.TEACHER;
+    const query = includeInactive === 'true' && !isTeacher ? {} : { isActive: true };
+    if (isTeacher) query['teachers.teacher'] = req.user.id;
     const subjects = await Subject.find(query)
       .populate('departments', 'name code')
       .populate('subDepartments', 'name code department')
       .populate('batches', 'name code standard')
-      .populate('classes', 'className subject')
+      .populate({
+        path: 'classes', select: 'className subject',
+        ...(isTeacher && { match: { ...assignedClassFilter(req.user.id), isDeleted: false } })
+      })
       .populate('teachers.teacher', 'fullName email role')
       .sort({ name: 1 });
 
@@ -57,19 +64,9 @@ router.get('/subjects', auth, async (req, res) => {
 
 // @route   POST /api/exams/subjects
 // @desc    Create new subject
-// @access  Private (All except Parents)
-router.post('/subjects', auth, async (req, res) => {
+// @access  Private (Academic management roles)
+router.post('/subjects', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.HOD), async (req, res) => {
   try {
-    const userRole = req.user.role;
-
-    // Check permissions - all except parents
-    if (userRole === ROLES.PARENT) {
-      return res.status(403).json({
-        success: false,
-        message: 'Parents cannot create subjects'
-      });
-    }
-
     const { name, code, description, departments, subDepartments, batches, standards, classes, teachers } = req.body;
 
     // Validate required fields
@@ -211,6 +208,9 @@ router.post('/preview-students', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PR
     const query = req.body.selectionType === 'custom' && customIds.length > 0
       ? buildExamStudentQuery({ ...req.body, customStudents: customIds })
       : buildExamStudentQuery(req.body);
+    if (req.user.role === ROLES.TEACHER) {
+      query.$and = [...(query.$and || []), { _id: { $in: await teacherStudentIds(req.user.id) } }];
+    }
     const totalStudents = await Student.countDocuments(query);
     const students = await Student.find(query)
       .select(getStudentSelectFields)
@@ -298,6 +298,7 @@ router.get('/', auth, async (req, res) => {
 
     // Fetch all exams that match non-year filters
     console.log('📋 Exam query:', JSON.stringify(query));
+    const assignedIds = req.user.role === ROLES.TEACHER ? await teacherStudentIds(req.user.id) : null;
     const examsRaw = await Exam.find(query)
       .select(examRemarksRoles.includes(req.user.role) ? '+remarks' : '-remarks')
       .populate('targetDepartment', 'name code')
@@ -306,7 +307,10 @@ router.get('/', auth, async (req, res) => {
       .populate('targetBatches', 'name code academicYear')
       .populate('subjects.subject', 'name code')
       .populate('subjects.teacherAccess.teacher', 'fullName email role')
-      .populate('customStudents', 'admissionNo fullName')
+      .populate({
+        path: 'customStudents', select: 'admissionNo fullName',
+        ...(assignedIds && { match: { _id: { $in: assignedIds } } })
+      })
       .populate('invigilators', 'fullName email role')
       .populate('createdBy', 'fullName email')
       .sort({ examDate: -1 });
@@ -358,7 +362,8 @@ router.get('/', auth, async (req, res) => {
             status: 'active'
           });
         } else {
-          let studentQuery = { 
+          let studentQuery = {
+            ...(assignedIds && { _id: { $in: assignedIds } }),
             isActive: true, 
             status: 'active'
           };
@@ -454,6 +459,13 @@ router.get('/:id', auth, async (req, res) => {
       if (!hasAccess) return res.status(403).json({ success: false, message: 'You do not have access to this exam.' });
     }
 
+    const assignedIds = req.user.role === ROLES.TEACHER ? await teacherStudentIds(req.user.id) : null;
+    const rosterScope = assignedIds ? { $and: [{ _id: { $in: assignedIds } }] } : {};
+    if (assignedIds) {
+      const assigned = new Set(assignedIds.map(String));
+      exam.customStudents = exam.customStudents.filter(student => assigned.has(String(student?._id || student)));
+    }
+
     // Get students for this exam
     // Priority 1: Students who have results (preserve historical data)
     // Priority 2: Students who were eligible at exam creation time
@@ -472,6 +484,7 @@ router.get('/:id', auth, async (req, res) => {
     if (studentIdsFromResults.length > 0) {
       // Exam has results - show students from results (regardless of current status)
       studentsWithResults = await Student.find({
+        ...rosterScope,
         _id: { $in: studentIdsFromResults },
         isActive: true,
         status: 'active'
@@ -487,6 +500,7 @@ router.get('/:id', auth, async (req, res) => {
     if (exam.selectionType === 'custom') {
       // For custom exams, use stored customStudents list
       eligibleStudents = await Student.find({
+        ...rosterScope,
         _id: { $in: exam.customStudents.map(s => s._id || s) },
         isActive: true,
         status: 'active'
@@ -497,7 +511,8 @@ router.get('/:id', auth, async (req, res) => {
         .populate('batches', 'name code academicYear')
         .sort({ fullName: 1 });
     } else {
-      let studentQuery = { 
+      let studentQuery = {
+        ...rosterScope,
         isActive: true,
         status: 'active' // Only active students for new exams
       };
@@ -576,7 +591,7 @@ router.get('/:id', auth, async (req, res) => {
 
 // @route   POST /api/exams
 // @desc    Create new exam
-// @access  Private (All except Parents)
+// @access  Private (Academic management roles)
 router.post('/', auth, async (req, res) => {
   try {
     const userRole = req.user.role;

@@ -12,7 +12,30 @@ import SubDepartment from '../models/SubDepartment.js';
 import Batch from '../models/Batch.js';
 import User from '../models/User.js';
 
+import {
+  assignedClassFilter, teacherStudentIds, teacherRosterSet, inTeacherRoster, limitAttendanceToRoster
+} from '../utils/teacherStudentScope.js';
+
 const router = express.Router();
+
+function scopedClass(classData, roster) {
+  if (!roster) return classData;
+  const data = classData.toObject({ virtuals: true });
+  const students = data.students.filter(entry => inTeacherRoster(entry, roster));
+  const activeStudentsList = students.filter(student => student.status === 'active');
+  const { averageAttendance, ...statistics } = data.statistics || {};
+  return {
+    ...data,
+    students,
+    activeStudentsList,
+    studentCount: activeStudentsList.length,
+    statistics: {
+      ...statistics,
+      totalStudents: students.length,
+      activeStudents: activeStudentsList.length
+    }
+  };
+}
 
 // ==================== CLASS MANAGEMENT APIS ====================
 
@@ -42,10 +65,7 @@ router.get('/', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES.CO
     
     // Filter to only classes user can access
     if (myClasses === 'true' || req.user.role === ROLES.TEACHER) {
-      query.$or = [
-        { classTeacher: req.user.id },
-        { 'additionalTeachers.teacher': req.user.id }
-      ];
+      Object.assign(query, assignedClassFilter(req.user.id));
     }
     
     if (academicYear) {
@@ -82,12 +102,13 @@ router.get('/', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES.CO
     };
 
     const classes = await SubjectClass.paginate(query, options);
+    const roster = req.user.role === ROLES.TEACHER ? await teacherRosterSet(req.user.id) : null;
 
     res.json({
       success: true,
       message: 'Classes retrieved successfully',
       data: {
-        classes: classes.docs,
+        classes: classes.docs.map(classData => scopedClass(classData, roster)),
         pagination: {
           currentPage: classes.page,
           totalPages: classes.totalPages,
@@ -446,6 +467,7 @@ router.get('/:id', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES
       }
     }
 
+    const roster = req.user.role === ROLES.TEACHER ? await teacherRosterSet(req.user.id) : null;
     // Get recent attendance sessions
     const recentSessions = await ClassAttendance.find({
       subjectClass: req.params.id,
@@ -453,14 +475,17 @@ router.get('/:id', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES
     })
     .sort({ sessionDate: -1 })
     .limit(5)
-    .select('sessionId sessionDate sessionStartTime sessionEndTime statistics sessionStatus');
+    .select('sessionId sessionDate sessionStartTime sessionEndTime statistics sessionStatus' + (roster ? ' attendance' : ''));
 
     res.json({
       success: true,
       message: 'Class details retrieved successfully',
       data: {
-        class: classData,
-        recentSessions
+        class: scopedClass(classData, roster),
+        recentSessions: roster ? recentSessions.map(session => {
+          const { attendance, ...summary } = limitAttendanceToRoster(session, roster);
+          return summary;
+        }) : recentSessions
       }
     });
   } catch (error) {
@@ -474,7 +499,7 @@ router.get('/:id', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES
 });
 
 // 🎓 PUT /api/classes/:id - Update class
-router.put('/:id', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES.ADMIN), async (req, res) => {
+router.put('/:id', auth, permit(ROLES.HOD, ROLES.PRINCIPAL, ROLES.ADMIN), async (req, res) => {
   try {
     const classData = await SubjectClass.findOne({
       _id: req.params.id,
@@ -485,14 +510,6 @@ router.put('/:id', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES
       return res.status(404).json({
         success: false,
         message: 'Class not found'
-      });
-    }
-
-    // Check if user can edit this class
-    if (req.user.role === ROLES.TEACHER && !classData.canAccessClass(req.user.id, 'edit')) {
-      return res.status(403).json({
-        success: false,
-        message: 'Access denied to edit this class'
       });
     }
 
@@ -527,7 +544,7 @@ router.put('/:id', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES
 });
 
 // 🎓 DELETE /api/classes/:id - Delete class (soft delete)
-router.delete('/:id', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES.ADMIN), async (req, res) => {
+router.delete('/:id', auth, permit(ROLES.HOD, ROLES.PRINCIPAL, ROLES.ADMIN), async (req, res) => {
   try {
     const classData = await SubjectClass.findOne({
       _id: req.params.id,
@@ -538,14 +555,6 @@ router.delete('/:id', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, RO
       return res.status(404).json({
         success: false,
         message: 'Class not found'
-      });
-    }
-
-    // Check if user can delete this class
-    if (req.user.role === ROLES.TEACHER && classData.classTeacher.toString() !== req.user.id) {
-      return res.status(403).json({
-        success: false,
-        message: 'Only the class teacher can delete this class'
       });
     }
 
@@ -573,7 +582,7 @@ router.delete('/:id', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, RO
 // ==================== STUDENT MANAGEMENT IN CLASSES ====================
 
 // 👥 POST /api/classes/:id/students - Add students to class
-router.post('/:id/students', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES.ADMIN), async (req, res) => {
+router.post('/:id/students', auth, permit(ROLES.HOD, ROLES.PRINCIPAL, ROLES.ADMIN), async (req, res) => {
   try {
     const { students } = req.body; // Array of { studentId, academicSource, rollNumber, notes }
 
@@ -593,14 +602,6 @@ router.post('/:id/students', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCI
       return res.status(404).json({
         success: false,
         message: 'Class not found'
-      });
-    }
-
-    // Check permissions
-    if (req.user.role === ROLES.TEACHER && !classData.canAccessClass(req.user.id, 'edit')) {
-      return res.status(403).json({
-        success: false,
-        message: 'Access denied to modify this class'
       });
     }
 
@@ -680,7 +681,7 @@ router.post('/:id/students', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCI
 });
 
 // 👥 DELETE /api/classes/:id/students/:studentId - Remove student from class
-router.delete('/:id/students/:studentId', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES.ADMIN), async (req, res) => {
+router.delete('/:id/students/:studentId', auth, permit(ROLES.HOD, ROLES.PRINCIPAL, ROLES.ADMIN), async (req, res) => {
   try {
     const { reason = 'dropped' } = req.body;
 
@@ -693,14 +694,6 @@ router.delete('/:id/students/:studentId', auth, permit(ROLES.TEACHER, ROLES.HOD,
       return res.status(404).json({
         success: false,
         message: 'Class not found'
-      });
-    }
-
-    // Check permissions
-    if (req.user.role === ROLES.TEACHER && !classData.canAccessClass(req.user.id, 'edit')) {
-      return res.status(403).json({
-        success: false,
-        message: 'Access denied to modify this class'
       });
     }
 
@@ -768,6 +761,9 @@ router.get('/helpers/students-by-entity', auth, permit(ROLES.TEACHER, ROLES.HOD,
 
     // Allow loading all students if no filters provided (for initial load)
     let query = { isDeleted: false, isActive: true };
+    if (req.user.role === ROLES.TEACHER) {
+      query._id = { $in: await teacherStudentIds(req.user.id) };
+    }
     
     // Build query with correct Student schema fields
     if (departmentId) {

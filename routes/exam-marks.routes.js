@@ -7,7 +7,7 @@ import Subject from '../models/Subject.js';
 import { auth } from '../middleware/auth.js';
 import { ROLES } from '../utils/roles.js';
 
-import { requireAssignedStudent } from '../utils/teacherStudentScope.js';
+import { requireAssignedStudent, teacherStudentIds } from '../utils/teacherStudentScope.js';
 
 const router = express.Router();
 const canManageAllExamMarks = role => [ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL].includes(role);
@@ -43,6 +43,7 @@ router.get('/exam/:examId', auth, async (req, res) => {
     }
 
     const studentFilter = { status: 'active', isActive: true };
+    if (req.user.role === ROLES.TEACHER) studentFilter._id = { $in: await teacherStudentIds(req.user.id) };
     if (search) {
       studentFilter.$or = [
         { fullName: { $regex: search, $options: 'i' } },
@@ -230,6 +231,10 @@ router.post('/', auth, async (req, res) => {
         success: false,
         message: 'Exam, student, and subject marks are required'
       });
+    }
+
+    if (userRole === ROLES.TEACHER && !(await teacherStudentIds(userId)).some(id => String(id) === String(student))) {
+      return res.status(403).json({ success: false, message: 'You can only enter marks for students assigned to you.' });
     }
 
     // Verify exam and student exist
@@ -527,6 +532,12 @@ router.post('/subject-bulk', auth, async (req, res) => {
       (row.divisionMarks && row.divisionMarks.some(mark => mark.marksObtained !== '' && mark.marksObtained !== null && mark.marksObtained !== undefined)) ||
       (row.marksObtained !== '' && row.marksObtained !== null && row.marksObtained !== undefined)
     ));
+    if (userRole === ROLES.TEACHER) {
+      const assigned = new Set((await teacherStudentIds(userId)).map(String));
+      if (activeRows.some(row => !assigned.has(String(row.student)))) {
+        return res.status(403).json({ success: false, message: 'You can only enter marks for students assigned to you.' });
+      }
+    }
     const results = { success: [], errors: [], total: activeRows.length };
 
     for (let i = 0; i < activeRows.length; i++) {
@@ -801,8 +812,10 @@ router.get('/stats/:examId', auth, async (req, res) => {
   try {
     const { examId } = req.params;
 
+    const match = { exam: new mongoose.Types.ObjectId(examId) };
+    if (req.user.role === ROLES.TEACHER) match.student = { $in: await teacherStudentIds(req.user.id) };
     const stats = await ExamMarks.aggregate([
-      { $match: { exam: mongoose.Types.ObjectId(examId) } },
+      { $match: match },
       {
         $group: {
           _id: null,
@@ -824,7 +837,7 @@ router.get('/stats/:examId', auth, async (req, res) => {
     ]);
 
     const gradeDistribution = await ExamMarks.aggregate([
-      { $match: { exam: mongoose.Types.ObjectId(examId) } },
+      { $match: match },
       { $group: { _id: '$overallGrade', count: { $sum: 1 } } },
       { $sort: { _id: 1 } }
     ]);

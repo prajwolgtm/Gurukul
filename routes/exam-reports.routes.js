@@ -35,7 +35,12 @@ router.get('/exam/:examId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.P
     if ([ROLES.TEACHER, ROLES.HOD].includes(req.user.role) && !hasTeacherExamAccess(exam, req.user.id)) {
       return res.status(403).json({ success: false, message: 'You do not have access to this exam report.' });
     }
-    const entries = await loadReportEntries({ exam: exam._id });
+    const roster = req.user.role === ROLES.TEACHER ? { student: { $in: await teacherStudentIds(req.user.id) } } : {};
+    if (roster.student) {
+      const assigned = new Set(roster.student.$in.map(String));
+      exam.customStudents = exam.customStudents.filter(student => assigned.has(String(student)));
+    }
+    const entries = await loadReportEntries({ exam: exam._id, ...roster });
     res.json({ success: true, data: examReportResponse(exam, entries, req.query.format === 'detailed') });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Failed to generate exam report', error: error.message });
@@ -780,7 +785,8 @@ router.get('/pdf/subject/:examId/:subjectId', auth, permit(...pdfStaff), async (
     if (!canReadExam(exam, req.user)) return res.status(403).json({ success: false, message: 'You do not have access to this exam.' });
     const subject = exam.subjects.find(item => String(item.subject?._id) === req.params.subjectId)?.subject;
     if (!subject) return res.status(404).json({ success: false, message: 'Subject is not part of this exam' });
-    const entries = await loadReportEntries({ exam: exam._id });
+    const roster = req.user.role === ROLES.TEACHER ? { student: { $in: await teacherStudentIds(req.user.id) } } : {};
+    const entries = await loadReportEntries({ exam: exam._id, ...roster });
     if (!entries.length) return res.status(404).json({ success: false, message: 'No marks found for this exam' });
     await sendReportPdf(res, 'subject-marks-register.pdf', output => generateSubjectMarksheet(exam, subject, entries, output));
   } catch (error) {
@@ -816,7 +822,8 @@ router.get('/pdf/exam/:examId', auth, permit(...pdfStaff), async (req, res) => {
     const exam = await Exam.findOne(buildReportExamQuery({ examId: req.params.examId })).populate('subjects.subject', 'name code');
     if (!exam) return res.status(404).json({ success: false, message: 'Exam not found' });
     if (!canReadExam(exam, req.user)) return res.status(403).json({ success: false, message: 'You do not have access to this exam.' });
-    const entries = await loadReportEntries({ exam: exam._id });
+    const roster = req.user.role === ROLES.TEACHER ? { student: { $in: await teacherStudentIds(req.user.id) } } : {};
+    const entries = await loadReportEntries({ exam: exam._id, ...roster });
     if (!entries.length) return res.status(404).json({ success: false, message: 'No results found for this exam' });
     const cards = req.query.layout === 'cards';
     await sendReportPdf(res, cards ? 'student-result-cards.pdf' : 'exam-result-register.pdf',

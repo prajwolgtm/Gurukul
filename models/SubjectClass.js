@@ -176,7 +176,7 @@ SubjectClassSchema.virtual('studentCount').get(function() {
 
 SubjectClassSchema.virtual('allTeachers').get(function() {
   const teachers = [this.classTeacher];
-  this.additionalTeachers.forEach(at => teachers.push(at.teacher));
+  this.additionalTeachers?.forEach(at => teachers.push(at.teacher));
   return teachers;
 });
 

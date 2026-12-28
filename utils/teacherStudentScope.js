@@ -20,3 +20,32 @@ export async function requireAssignedStudent(req, res, next) {
     return next(error);
   }
 }
+
+export const assignedClassFilter = userId => ({
+  $or: [{ classTeacher: userId }, { 'additionalTeachers.teacher': userId }]
+});
+
+export async function teacherRosterSet(userId) {
+  return new Set((await teacherStudentIds(userId)).map(String));
+}
+
+export function inTeacherRoster(entry, roster) {
+  return roster.has(String(entry.student?._id || entry.student));
+}
+
+export function limitAttendanceToRoster(record, roster) {
+  if (!roster) return record;
+  const data = record.toObject();
+  const attendance = data.attendance.filter(entry => inTeacherRoster(entry, roster));
+  const count = status => attendance.filter(entry => entry.status === status).length;
+  const presentCount = count('present'), lateCount = count('late');
+  return {
+    ...data,
+    attendance,
+    statistics: {
+      totalStudents: attendance.length, presentCount, lateCount, absentCount: count('absent'),
+      excusedCount: count('excused'), leftEarlyCount: count('left-early'),
+      attendancePercentage: attendance.length ? Math.round((presentCount + lateCount) / attendance.length * 100) : 0
+    }
+  };
+}

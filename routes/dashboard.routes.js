@@ -14,7 +14,7 @@ import VisitRequest from '../models/VisitRequest.js';
 import Department from '../models/Department.js';
 import SubDepartment from '../models/SubDepartment.js';
 
-import { teacherStudentIds } from '../utils/teacherStudentScope.js';
+import { assignedClassFilter, teacherStudentIds } from '../utils/teacherStudentScope.js';
 
 import { buildExamStudentQuery } from '../utils/studentAudience.js';
 import { loadReportEntries } from '../utils/resultReportData.js';
@@ -93,7 +93,7 @@ router.get('/summary', auth, async (req, res) => {
     // Class Statistics (filtered by academic year)
     const classQuery = {
       'academicInfo.academicYear': selectedYear,
-      ...(teacher && { 'students.student': { $in: assignedIds }, isDeleted: { $ne: true } })
+      ...(teacher && { ...assignedClassFilter(userId), isDeleted: { $ne: true } })
     };
     
     // Note: SubjectClass uses academicInfo.academicYear, Exam uses academicYear directly
@@ -103,6 +103,8 @@ router.get('/summary', auth, async (req, res) => {
       status: 'active'
     });
 
+    const assignedClassIds = teacher ? await SubjectClass.distinct('_id', classQuery) : [];
+
     // Attendance Statistics (for the academic year)
     const attendanceStats = await ClassAttendance.aggregate([
       {
@@ -111,7 +113,7 @@ router.get('/summary', auth, async (req, res) => {
         }
       },
       ...(teacher ? [
-        { $match: { 'attendance.student': { $in: assignedIds }, isDeleted: { $ne: true }, sessionStatus: 'completed' } },
+        { $match: { subjectClass: { $in: assignedClassIds }, 'attendance.student': { $in: assignedIds }, isDeleted: { $ne: true }, sessionStatus: 'completed' } },
         { $set: { attendance: { $filter: {
           input: { $ifNull: ['$attendance', []] },
           as: 'row', cond: { $in: ['$$row.student', assignedIds] }
