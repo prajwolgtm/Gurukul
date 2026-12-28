@@ -22,6 +22,7 @@ test('account directory applies role boundaries and invalidates old sessions on 
     const teacher = await add('Teacher One', 'Teacher');
     const guard = await add('Guard One', 'Security');
     const principal = await add('Principal One', 'Principal');
+    const parent = await add('Parent One', 'Parent');
     process.env.GURUKUL_SUPER_ADMIN_IDS = String(superAdmin);
 
     const app = express().use(express.json()).use(router);
@@ -40,6 +41,12 @@ test('account directory applies role boundaries and invalidates old sessions on 
       return { status: response.status, data: await response.json() };
     };
     assert.equal((await call(principal, 'Principal', '/directory')).status, 403);
+    const directory = await call(admin, 'Admin', '/directory');
+    assert.equal(directory.data.totalMatches, 5);
+    assert.equal(directory.data.roles.includes('Parent'), false);
+    assert.equal('Parent' in directory.data.counts, false);
+    assert.equal(directory.data.accounts.some(account => account._id === String(parent)), false);
+    assert.equal((await call(admin, 'Admin', '/directory?search=Parent%20One')).data.totalMatches, 0);
     const list = await call(admin, 'Admin', '/directory?role=Teacher&search=Teacher%20One');
     assert.equal(list.status, 200);
     assert.equal(list.data.accounts.length, 1);

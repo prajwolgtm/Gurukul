@@ -1,5 +1,20 @@
 import mongoose from 'mongoose';
 
+const audienceRule = new mongoose.Schema({
+  selectionType: { type: String, required: true, enum: ['department', 'departmentStandard', 'subDepartment', 'batch', 'standard'] },
+  targetDepartment: { type: mongoose.Schema.Types.ObjectId, ref: 'Department' },
+  targetSubDepartments: [{ type: mongoose.Schema.Types.ObjectId, ref: 'SubDepartment' }],
+  targetBatches: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Batch' }],
+  targetStandards: [String],
+  targetDepartmentStandard: String
+}, { _id: false });
+
+const studentAudience = new mongoose.Schema({
+  audienceCriteria: [audienceRule],
+  customStudents: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Student' }],
+  assignedStudents: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Student' }]
+}, { _id: false });
+
 const teacherSchema = new mongoose.Schema({
   // Reference to User account
   user: {
@@ -93,6 +108,8 @@ const teacherSchema = new mongoose.Schema({
     ref: 'Batch'
   }],
   
+  studentAudience: { type: studentAudience, select: false },
+
   // Subjects they can teach
   subjects: [{
     type: String,

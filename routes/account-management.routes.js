@@ -10,7 +10,7 @@ import { ROLES, ACCOUNT_MANAGERS, TEACHER_VERIFIERS, FULL_ACCESS_ROLES } from '.
 const router = express.Router();
 
 const accountFields = 'fullName email role accountStatus isActive isVerified createdAt';
-const directoryRoles = [SUPER_ADMIN, ...STAFF_ROLES, ROLES.PARENT, ROLES.STUDENT];
+const directoryRoles = [SUPER_ADMIN, ...STAFF_ROLES, ROLES.STUDENT];
 
 const accountRow = (account, actor) => ({
   ...account,
@@ -26,7 +26,7 @@ router.get('/directory', auth, permit(ROLES.ADMIN), async (req, res) => {
     }
 
     const superIds = superAdminIds().map(id => new mongoose.Types.ObjectId(id));
-    const filter = {};
+    const filter = { role: { $ne: ROLES.PARENT } };
     if (role === SUPER_ADMIN) Object.assign(filter, { role: ROLES.ADMIN, _id: { $in: superIds } });
     else if (role) {
       filter.role = role;
@@ -46,6 +46,7 @@ router.get('/directory', auth, permit(ROLES.ADMIN), async (req, res) => {
     const [totalMatches, counts] = await Promise.all([
       User.countDocuments(filter),
       User.aggregate([
+        { $match: { role: { $ne: ROLES.PARENT } } },
         { $group: { _id: { $cond: [
           { $and: [{ $eq: ['$role', ROLES.ADMIN] }, { $in: ['$_id', superIds] }] },
           SUPER_ADMIN, '$role'
@@ -78,7 +79,7 @@ router.patch('/directory/:userId/role', auth, permit(ROLES.ADMIN), async (req, r
     }
 
     const account = await User.findById(userId).select(accountFields).lean();
-    if (!account) return res.status(404).json({ success: false, message: 'Account not found.' });
+    if (!account || account.role === ROLES.PARENT) return res.status(404).json({ success: false, message: 'Account not found.' });
     if (account.role !== currentRole) return res.status(409).json({ success: false, message: 'The role changed. Refresh the list and try again.' });
     if (!allowedRoleChanges(req.user, account).includes(role)) {
       return res.status(403).json({ success: false, message: 'You cannot make this role change.' });

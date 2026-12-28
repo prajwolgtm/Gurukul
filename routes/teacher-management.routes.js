@@ -1,6 +1,7 @@
 import { canManageCredentials } from '../utils/accountRoles.js';
 import express from 'express';
 import bcrypt from 'bcryptjs';
+import mongoose from 'mongoose';
 import User from '../models/User.js';
 import Teacher from '../models/Teacher.js';
 import Department from '../models/Department.js';
@@ -8,6 +9,9 @@ import SubDepartment from '../models/SubDepartment.js';
 import Batch from '../models/Batch.js';
 import TeacherAssignment from '../models/TeacherAssignment.js';
 import { auth } from '../middleware/auth.js';
+import { permit } from '../middleware/rbac.js';
+import Student from '../models/Student.js';
+import { buildExamStudentQuery, getStudentSelectFields, resolveCustomStudentIds } from '../utils/studentAudience.js';
 import { ROLES } from '../utils/roles.js';
 
 const router = express.Router();
@@ -564,6 +568,68 @@ router.put('/:id/status', auth, async (req, res) => {
   } catch (error) {
     console.error('Error changing teacher status:', error);
     res.status(500).json({ success: false, message: 'Error changing status', error: error.message });
+  }
+});
+
+const isId = value => typeof value === 'string' && mongoose.isObjectIdOrHexString(value);
+const isStandard = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 64;
+const isList = (value, validate) => Array.isArray(value) && value.length > 0 && value.every(validate);
+
+function normalizeAudienceRule(rule) {
+  const { selectionType, targetDepartment, targetSubDepartments, targetBatches, targetStandards, targetDepartmentStandard } = rule || {};
+  if (selectionType === 'standard' && isList(targetStandards, isStandard)) return { selectionType, targetStandards };
+  if (!isId(targetDepartment)) return null;
+  if (selectionType === 'department') return { selectionType, targetDepartment };
+  if (selectionType === 'departmentStandard' && isStandard(targetDepartmentStandard)) return { selectionType, targetDepartment, targetDepartmentStandard };
+  if (selectionType === 'subDepartment' && isList(targetSubDepartments, isId)) return { selectionType, targetDepartment, targetSubDepartments };
+  if (selectionType === 'batch' && isList(targetBatches, isId)) return { selectionType, targetDepartment, targetBatches };
+  return null;
+}
+
+const loadAssignedStudents = ids => Student.find(buildExamStudentQuery({ selectionType: 'custom', customStudents: ids }))
+  .select(getStudentSelectFields).populate('department', 'name').sort({ fullName: 1 }).lean();
+
+router.get('/:id/student-audience', auth, async (req, res) => {
+  try {
+    const isManager = TEACHER_MANAGERS.includes(req.user.role);
+    if (!isManager && req.user.role !== ROLES.TEACHER) return res.sendStatus(403);
+    if (!isId(req.params.id)) return res.sendStatus(404);
+    const filter = { _id: req.params.id, ...(isManager ? {} : { user: req.user.id }) };
+    const teacher = await Teacher.findOne(filter).select('+studentAudience').lean();
+    if (!teacher) return res.sendStatus(404);
+    const { audienceCriteria = [], customStudents = [], assignedStudents = [] } = teacher.studentAudience || {};
+    const students = await loadAssignedStudents(assignedStudents);
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ audienceCriteria, customStudents, students });
+  } catch (error) {
+    console.error('Error loading assigned students:', error);
+    res.status(500).json({ message: 'Unable to load assigned students.' });
+  }
+});
+
+router.put('/:id/student-audience', auth, permit(...TEACHER_MANAGERS), async (req, res) => {
+  try {
+    if (!isId(req.params.id)) return res.sendStatus(404);
+    const { customStudents, audienceCriteria } = req.body || {};
+    if (!Array.isArray(customStudents) || !customStudents.every(isId) || !Array.isArray(audienceCriteria)) {
+      return res.status(400).json({ message: 'Choose valid student audience rules and students.' });
+    }
+    const rules = audienceCriteria.map(normalizeAudienceRule);
+    if (rules.some(rule => !rule)) return res.status(400).json({ message: 'Choose valid student audience rules and students.' });
+    const ids = await resolveCustomStudentIds({ customStudents, audienceCriteria: rules });
+    const students = await loadAssignedStudents(ids);
+    const assignedStudents = students.map(student => student._id);
+    const active = new Set(assignedStudents.map(String));
+    const manualIds = [...new Set(customStudents.map(id => id.toLowerCase()))].filter(id => active.has(id));
+    const teacher = await Teacher.findByIdAndUpdate(req.params.id, {
+      $set: { studentAudience: { audienceCriteria: rules, customStudents: manualIds, assignedStudents } }
+    }, { runValidators: true }).select('_id');
+    if (!teacher) return res.sendStatus(404);
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ audienceCriteria: rules, customStudents: manualIds, students });
+  } catch (error) {
+    console.error('Error assigning students to teacher:', error);
+    res.status(500).json({ message: 'Unable to save student assignments.' });
   }
 });
 
