@@ -116,6 +116,8 @@ const StudentSchema = new mongoose.Schema({
     trim: true
   },
 
+  teacherAssignmentRevision: { type: Number, select: false },
+
   // Academic Assignment - SINGLE DEPARTMENT, MULTIPLE SUB-DEPARTMENTS & BATCHES
   department: {
     type: mongoose.Schema.Types.ObjectId,

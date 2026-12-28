@@ -125,6 +125,18 @@ router.get('/', auth, async (req, res) => {
   }
 });
 
+router.get('/my-students', auth, permit(ROLES.TEACHER), async (req, res) => {
+  try {
+    const teacher = await Teacher.findOne({ user: req.user.id }).select('+studentAudience').lean();
+    const students = await loadAssignedStudents(teacher?.studentAudience?.assignedStudents || []);
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ students });
+  } catch (error) {
+    console.error('Error loading teacher roster:', error);
+    res.status(500).json({ message: 'Unable to load assigned students.' });
+  }
+});
+
 // @route   GET /api/teachers/:id
 // @desc    Get single teacher
 // @access  Private
@@ -586,8 +598,64 @@ function normalizeAudienceRule(rule) {
   return null;
 }
 
-const loadAssignedStudents = ids => Student.find(buildExamStudentQuery({ selectionType: 'custom', customStudents: ids }))
-  .select(getStudentSelectFields).populate('department', 'name').sort({ fullName: 1 }).lean();
+const rosterQuery = query => Student.find(query).select(getStudentSelectFields)
+  .populate('department', 'name').sort({ fullName: 1, _id: 1 }).lean();
+const loadAssignedStudents = ids => rosterQuery(buildExamStudentQuery({ selectionType: 'custom', customStudents: ids }));
+
+async function loadAudienceSelection(body) {
+  const { customStudents, audienceCriteria } = body || {};
+  if (!Array.isArray(customStudents) || !customStudents.every(isId) || !Array.isArray(audienceCriteria)) return null;
+  const rules = audienceCriteria.map(normalizeAudienceRule);
+  if (rules.some(rule => !rule)) return null;
+  const ids = await resolveCustomStudentIds({ customStudents, audienceCriteria: rules });
+  return { rules, ids, manualIds: [...new Set(customStudents.map(id => id.toLowerCase()))] };
+}
+
+async function audienceConflicts(teacher, ids, session) {
+  const otherTeachers = await Teacher.find({ _id: { $ne: teacher._id }, 'studentAudience.assignedStudents': { $in: ids } })
+    .select('studentAudience').session(session || null).lean();
+  const current = new Set((teacher.studentAudience?.assignedStudents || []).map(String));
+  return new Set(otherTeachers.flatMap(other => other.studentAudience.assignedStudents.map(String)).filter(id => !current.has(id)));
+}
+
+router.get('/:id/student-audience/search', auth, permit(...TEACHER_MANAGERS), async (req, res) => {
+  try {
+    if (!isId(req.params.id)) return res.sendStatus(404);
+    const teacher = await Teacher.findById(req.params.id).select('+studentAudience').lean();
+    if (!teacher) return res.sendStatus(404);
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+    if (search.length < 2) return res.json({ students: [] });
+    const students = await rosterQuery(buildExamStudentQuery({
+      search: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    })).limit(20);
+    const conflicts = await audienceConflicts(teacher, students.map(student => student._id));
+    res.json({ students: students.map(student => ({ ...student, alreadyAssigned: conflicts.has(String(student._id)) })) });
+  } catch (error) {
+    console.error('Error searching teacher roster:', error);
+    res.status(500).json({ message: 'Could not search students. Please try again.' });
+  }
+});
+
+router.post('/:id/student-audience/preview', auth, permit(...TEACHER_MANAGERS), async (req, res) => {
+  try {
+    if (!isId(req.params.id)) return res.sendStatus(404);
+    const teacher = await Teacher.findById(req.params.id).select('+studentAudience').lean();
+    if (!teacher) return res.sendStatus(404);
+    const selection = await loadAudienceSelection(req.body);
+    if (!selection) return res.status(400).json({ message: 'Choose valid student audience rules and students.' });
+    const students = await loadAssignedStudents(selection.ids);
+    const conflicts = await audienceConflicts(teacher, selection.ids);
+    const available = students.filter(student => !conflicts.has(String(student._id)));
+    res.json({
+      students: available.slice(0, 8),
+      totalStudents: available.length,
+      blockedStudents: students.filter(student => conflicts.has(String(student._id)))
+    });
+  } catch (error) {
+    console.error('Error previewing teacher roster:', error);
+    res.status(500).json({ message: 'Unable to preview assigned students.' });
+  }
+});
 
 router.get('/:id/student-audience', auth, async (req, res) => {
   try {
@@ -610,23 +678,37 @@ router.get('/:id/student-audience', auth, async (req, res) => {
 router.put('/:id/student-audience', auth, permit(...TEACHER_MANAGERS), async (req, res) => {
   try {
     if (!isId(req.params.id)) return res.sendStatus(404);
-    const { customStudents, audienceCriteria } = req.body || {};
-    if (!Array.isArray(customStudents) || !customStudents.every(isId) || !Array.isArray(audienceCriteria)) {
-      return res.status(400).json({ message: 'Choose valid student audience rules and students.' });
-    }
-    const rules = audienceCriteria.map(normalizeAudienceRule);
-    if (rules.some(rule => !rule)) return res.status(400).json({ message: 'Choose valid student audience rules and students.' });
-    const ids = await resolveCustomStudentIds({ customStudents, audienceCriteria: rules });
-    const students = await loadAssignedStudents(ids);
-    const assignedStudents = students.map(student => student._id);
-    const active = new Set(assignedStudents.map(String));
-    const manualIds = [...new Set(customStudents.map(id => id.toLowerCase()))].filter(id => active.has(id));
-    const teacher = await Teacher.findByIdAndUpdate(req.params.id, {
-      $set: { studentAudience: { audienceCriteria: rules, customStudents: manualIds, assignedStudents } }
-    }, { runValidators: true }).select('_id');
-    if (!teacher) return res.sendStatus(404);
+    const selection = await loadAudienceSelection(req.body);
+    if (!selection) return res.status(400).json({ message: 'Choose valid student audience rules and students.' });
+
+    const result = await mongoose.connection.transaction(async session => {
+      const teacher = await Teacher.findById(req.params.id).select('+studentAudience').session(session).lean();
+      if (!teacher) return null;
+
+      // Concurrent changes to any of the same students must retry against the new roster.
+      const previousIds = teacher.studentAudience?.assignedStudents || [];
+      const affectedIds = [...new Set([...previousIds.map(String), ...selection.ids])];
+      if (affectedIds.length) {
+        await Student.updateMany({ _id: { $in: affectedIds } }, { $inc: { teacherAssignmentRevision: 1 } }, { session, timestamps: false });
+      }
+
+      const students = await loadAssignedStudents(selection.ids).session(session);
+      const conflicts = await audienceConflicts(teacher, selection.ids, session);
+      const available = students.filter(student => !conflicts.has(String(student._id)));
+      const assignedStudents = available.map(student => student._id);
+      const active = new Set(assignedStudents.map(String));
+      const customStudents = selection.manualIds.filter(id => active.has(id));
+      await Teacher.updateOne({ _id: teacher._id }, {
+        $set: { studentAudience: { audienceCriteria: selection.rules, customStudents, assignedStudents } }
+      }, { session, runValidators: true });
+      return {
+        audienceCriteria: selection.rules, customStudents, students: available,
+        blockedStudents: students.filter(student => conflicts.has(String(student._id)))
+      };
+    });
+    if (!result) return res.sendStatus(404);
     res.set('Cache-Control', 'private, no-store');
-    res.json({ audienceCriteria: rules, customStudents: manualIds, students });
+    res.json(result);
   } catch (error) {
     console.error('Error assigning students to teacher:', error);
     res.status(500).json({ message: 'Unable to save student assignments.' });

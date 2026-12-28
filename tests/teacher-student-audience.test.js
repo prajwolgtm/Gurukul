@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import profileRouter from '../routes/student-profile.routes.js';
 import teacherRouter from '../routes/teacher-management.routes.js';
 import examRouter from '../routes/exam-management.routes.js';
@@ -12,19 +12,22 @@ import Teacher from '../models/Teacher.js';
 import User from '../models/User.js';
 
 test('a teacher profile saves the same active roster as the exam custom audience preview', async () => {
-  const mongo = await MongoMemoryServer.create();
+  const mongo = await MongoMemoryReplSet.create();
   let server;
   try {
     process.env.JWT_SECRET = 'local-teacher-audience-test';
     await mongoose.connect(mongo.getUri(), { autoIndex: false });
     const id = () => new mongoose.Types.ObjectId();
     const admin = id(), teacherUser = id(), otherTeacher = id(), parent = id(), department = id(), shakha = id();
-    const teacher = id(), fromRule = id(), manuallyAdded = id(), leftOut = id();
+    const teacher = id(), secondTeacherProfile = id(), fromRule = id(), manuallyAdded = id(), leftOut = id();
     await User.collection.insertMany([
       { _id: admin, role: 'Admin' }, { _id: teacherUser, role: 'Teacher', fullName: 'Sample Teacher' },
       { _id: otherTeacher, role: 'Teacher' }, { _id: parent, role: 'Parent' }
     ]);
-    await Teacher.collection.insertOne({ _id: teacher, user: teacherUser, employeeId: 'SAMPLE-1' });
+    await Teacher.collection.insertMany([
+      { _id: teacher, user: teacherUser, employeeId: 'SAMPLE-1' },
+      { _id: secondTeacherProfile, user: otherTeacher, employeeId: 'SAMPLE-2' }
+    ]);
     await Student.collection.insertMany([
       { _id: fromRule, fullName: 'Sample A', department, subDepartments: [shakha], status: 'active', isActive: true },
       { _id: manuallyAdded, fullName: 'Sample B', status: 'active', isActive: true },
@@ -69,9 +72,29 @@ test('a teacher profile saves the same active roster as the exam custom audience
     assert.equal(studentProfile.status, 200);
     assert.deepEqual((await studentProfile.json()).data.assignedTeachers, ['Sample Teacher']);
     assert.equal((await call(parent, 'Parent', profilePath)).status, 403);
+    const ownRoster = await (await call(teacherUser, 'Teacher', '/teachers/my-students')).json();
+    assert.deepEqual(ownRoster.students.map(student => student._id), [String(fromRule), String(manuallyAdded)]);
+    const otherRoster = await (await call(otherTeacher, 'Teacher', '/teachers/my-students')).json();
+    assert.deepEqual(otherRoster.students, []);
+    assert.equal((await call(parent, 'Parent', '/teachers/my-students')).status, 403);
+    const otherEndpoint = '/teachers/' + secondTeacherProfile + '/student-audience';
+    const onlyManual = { audienceCriteria: [], customStudents: [String(fromRule)] };
+    const search = await (await call(admin, 'Admin', otherEndpoint + '/search?search=Sample%20A')).json();
+    assert.equal(search.students[0].alreadyAssigned, true);
+    const blockedPreview = await (await call(admin, 'Admin', otherEndpoint + '/preview', 'POST', onlyManual)).json();
+    assert.equal(blockedPreview.totalStudents, 0);
+    assert.equal(blockedPreview.blockedStudents[0]._id, String(fromRule));
+    const blockedSave = await (await call(admin, 'Admin', otherEndpoint, 'PUT', onlyManual)).json();
+    assert.deepEqual(blockedSave.students, []);
+    assert.equal(blockedSave.blockedStudents[0]._id, String(fromRule));
     assert.equal((await call(admin, 'Admin', endpoint, 'PUT', { audienceCriteria: [], customStudents: [] })).status, 200);
     assert.deepEqual((await (await call(admin, 'Admin', endpoint)).json()).students, []);
     assert.deepEqual((await (await call(admin, 'Admin', profilePath)).json()).data.assignedTeachers, []);
+    const attempts = await Promise.all([endpoint, otherEndpoint].map(path => call(admin, 'Admin', path, 'PUT', onlyManual)));
+    assert.ok(attempts.every(response => response.status === 200));
+    const rosters = await Promise.all(attempts.map(response => response.json()));
+    assert.deepEqual(rosters.map(roster => roster.students.length).sort(), [0, 1]);
+    assert.equal(await Teacher.countDocuments({ 'studentAudience.assignedStudents': fromRule }), 1);
   } finally {
     if (server) await new Promise(resolve => server.close(resolve));
     await mongoose.disconnect();
