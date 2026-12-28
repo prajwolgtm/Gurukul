@@ -96,11 +96,11 @@ function studentCard(doc, student, exam, entry) {
   const fields = [
     ['STUDENT NAME', name(student)], ['ADMISSION NUMBER', student.admissionNo || student.studentId || '-'],
     ['VEDA / DEPARTMENT', student.department?.name || '-'], ['SHAKHA', student.subDepartments?.map(s => s.name).filter(Boolean).join(', ') || student.shaakha || '-'],
-    ['STANDARD / CLASS', student.currentStandard || student.admittedToStandard || '-'], ['ROLL NUMBER', student.rollNo || '-']
+    ['STANDARD / CLASS', student.currentStandard || student.admittedToStandard || '-']
   ];
   for (let i = 0; i < fields.length; i += 2) {
     let bottom = y;
-    for (let j = 0; j < 2; j++) {
+    for (let j = 0; j < 2 && i + j < fields.length; j++) {
       const x = 40 + j * (w / 2 + 4);
       text(doc, fields[i + j][0], x, y, w / 2 - 14, 8, true, 'left', muted);
       text(doc, fields[i + j][1], x, y + 14, w / 2 - 14, 11, true);
