@@ -6,6 +6,10 @@ import Batch from '../models/Batch.js';
 import { auth } from '../middleware/auth.js';
 import { ROLES } from '../utils/roles.js';
 
+import { requireAssignedStudent, teacherStudentIds } from '../utils/teacherStudentScope.js';
+
+import { getStudentSelectFields } from '../utils/studentAudience.js';
+
 const router = express.Router();
 
 // @route   GET /api/students
@@ -25,6 +29,7 @@ const listStudents = async (req, res) => {
 
     // Build query
     let query = { isActive: true };
+    if (req.user.role === ROLES.TEACHER) query._id = { $in: await teacherStudentIds(req.user.id) };
 
     if (department) query.department = department;
     if (subDepartment) query.subDepartments = subDepartment;
@@ -53,6 +58,7 @@ const listStudents = async (req, res) => {
     };
 
     const students = await Student.find(query)
+      .select(req.user.role === ROLES.TEACHER ? getStudentSelectFields : '')
       .populate(options.populate)
       .sort(options.sort)
       .limit(options.limit * 1)
@@ -338,9 +344,10 @@ router.post('/reference-import', auth, async (req, res) => {
 // @route   GET /api/students/:id
 // @desc    Get single student
 // @access  Private
-router.get('/:id', auth, async (req, res) => {
+router.get('/:id', auth, requireAssignedStudent, async (req, res) => {
   try {
     const student = await Student.findById(req.params.id)
+      .select(req.user.role === ROLES.TEACHER ? getStudentSelectFields : '')
       .populate('department', 'name code')
       .populate('subDepartments', 'name code')
       .populate('batches', 'name code academicYear');

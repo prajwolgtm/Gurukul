@@ -4,6 +4,19 @@ import express from 'express';
 import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import reportRouter from '../routes/exam-reports.routes.js';
+import dashboardRouter from '../routes/dashboard.routes.js';
+import attendanceRouter from '../routes/attendance.routes.js';
+import requestsRouter from '../routes/requests.routes.js';
+import studentsRouter from '../routes/students.routes.js';
+import Exam from '../models/Exam.js';
+import ExamResult from '../models/ExamResult.js';
+import ClassAttendance from '../models/ClassAttendance.js';
+import SubjectClass from '../models/SubjectClass.js';
+import LeaveRequest from '../models/LeaveRequest.js';
+import VisitRequest from '../models/VisitRequest.js';
+import DailyAttendance from '../models/DailyAttendance.js';
+import { getAcademicYearFromDate } from '../utils/academicYear.js';
 import profileRouter from '../routes/student-profile.routes.js';
 import teacherRouter from '../routes/teacher-management.routes.js';
 import examRouter from '../routes/exam-management.routes.js';
@@ -19,7 +32,7 @@ test('a teacher profile saves the same active roster as the exam custom audience
     await mongoose.connect(mongo.getUri(), { autoIndex: false });
     const id = () => new mongoose.Types.ObjectId();
     const admin = id(), teacherUser = id(), otherTeacher = id(), parent = id(), department = id(), shakha = id();
-    const teacher = id(), secondTeacherProfile = id(), fromRule = id(), manuallyAdded = id(), leftOut = id();
+    const teacher = id(), secondTeacherProfile = id(), fromRule = id(), manuallyAdded = id(), leftOut = id(), outside = id();
     await User.collection.insertMany([
       { _id: admin, role: 'Admin', email: 'admin@example.test' },
       { _id: teacherUser, role: 'Teacher', fullName: 'Sample Teacher', email: 'old@example.test' },
@@ -34,9 +47,12 @@ test('a teacher profile saves the same active roster as the exam custom audience
     await Student.collection.insertMany([
       { _id: fromRule, fullName: 'Sample A', department, subDepartments: [shakha], status: 'active', isActive: true },
       { _id: manuallyAdded, fullName: 'Sample B', status: 'active', isActive: true },
-      { _id: leftOut, fullName: 'Sample C', department, subDepartments: [shakha], status: 'leftout', isActive: false }
+      { _id: leftOut, fullName: 'Sample C', department, subDepartments: [shakha], status: 'leftout', isActive: false },
+      { _id: outside, fullName: 'Unassigned Student', status: 'active', isActive: true }
     ]);
-    const app = express().use(express.json()).use('/teachers', teacherRouter).use('/exams', examRouter).use('/profiles', profileRouter);
+    const app = express().use(express.json()).use('/teachers', teacherRouter).use('/exams', examRouter).use('/profiles', profileRouter)
+      .use('/reports', reportRouter).use('/dashboard', dashboardRouter).use('/attendance', attendanceRouter)
+      .use('/students', studentsRouter).use('/requests', requestsRouter);
     server = await new Promise(resolve => {
       const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
     });
@@ -44,7 +60,7 @@ test('a teacher profile saves the same active roster as the exam custom audience
       method,
       headers: {
         'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + jwt.sign({ id: String(actor), role }, process.env.JWT_SECRET)
+        Authorization: 'Bearer ' + jwt.sign({ id: String(actor), role, fullName: 'Sample Staff' }, process.env.JWT_SECRET)
       },
       body: body && JSON.stringify(body)
     });
@@ -92,6 +108,76 @@ test('a teacher profile saves the same active roster as the exam custom audience
     assert.equal(studentProfile.status, 200);
     assert.deepEqual((await studentProfile.json()).data.assignedTeachers, ['Sample Teacher']);
     assert.equal((await call(parent, 'Parent', profilePath)).status, 403);
+    const now = new Date();
+    const academicYear = getAcademicYearFromDate(now);
+    const ownExam = id(), unrelatedExam = id(), ownClass = id();
+    await Exam.collection.insertMany([
+      { _id: ownExam, name: 'Assigned exam', selectionType: 'custom', customStudents: [fromRule], academicYear, status: 'completed' },
+      { _id: unrelatedExam, name: 'Unassigned exam', selectionType: 'custom', customStudents: [outside], academicYear, status: 'completed' }
+    ]);
+    await ExamResult.collection.insertMany([
+      { exam: ownExam, student: fromRule, isPublished: true, publishedAt: now },
+      { exam: ownExam, student: outside, isPublished: true, publishedAt: now }
+    ]);
+    await SubjectClass.collection.insertMany([
+      { _id: ownClass, status: 'active', students: [{ student: fromRule }], academicInfo: { academicYear } },
+      { status: 'active', students: [{ student: outside }], academicInfo: { academicYear } }
+    ]);
+    await ClassAttendance.collection.insertOne({
+      subjectClass: ownClass, sessionStatus: 'completed', academicInfo: { academicYear },
+      attendance: [{ student: fromRule, status: 'present' }, { student: outside, status: 'absent' }]
+    });
+    await Promise.all([
+      LeaveRequest.collection.insertMany([fromRule, outside].map(student => ({ student, status: 'approved', startDate: now, endDate: now }))),
+      VisitRequest.collection.insertMany([fromRule, outside].map(student => ({ student, status: 'pending', preferredDate: now }))),
+      DailyAttendance.collection.insertMany([manuallyAdded, outside].map(student => ({
+        student, attendanceDate: now, lastSickMarkedAt: now, sessions: { morning_class: { status: 'Absent' } }
+      })))
+    ]);
+
+    const summary = await (await call(teacherUser, 'Teacher', '/dashboard/summary?academicYear=' + academicYear)).json();
+    assert.equal(summary.data.statistics.students.total, 2);
+    assert.equal(summary.data.statistics.students.active, 2);
+    assert.equal(summary.data.statistics.classes.active, 1);
+    assert.equal(summary.data.statistics.attendance.absent, 0);
+    assert.equal(summary.data.statistics.requests.leave.total, 1);
+    assert.equal(summary.data.statistics.requests.visit.total, 1);
+    assert.deepEqual(summary.data.recentActivity.exams.map(exam => exam.name), ['Assigned exam']);
+    assert.deepEqual(summary.data.recentActivity.results.map(result => result.studentName), ['Sample A']);
+    const report = await call(teacherUser, 'Teacher', '/reports/pdf/student/' + fromRule);
+    assert.equal(report.status, 200);
+    assert.match(report.headers.get('content-type'), /application\/pdf/);
+    await report.arrayBuffer();
+    assert.equal((await call(teacherUser, 'Teacher', '/reports/pdf/student/' + outside)).status, 403);
+    const today = await (await call(teacherUser, 'Teacher', '/attendance/today-status')).json();
+    assert.deepEqual(today.data.lists.sick.map(student => student.id), [String(manuallyAdded)]);
+    assert.deepEqual(today.data.lists.absent.map(student => student.id), [String(manuallyAdded)]);
+    assert.equal((await call(otherTeacher, 'Teacher', '/dashboard/summary')).status, 200);
+    const emptySummary = await (await call(otherTeacher, 'Teacher', '/dashboard/summary')).json();
+    assert.equal(emptySummary.data.statistics.students.total, 0);
+    assert.deepEqual(emptySummary.data.recentActivity.exams, []);
+    const listed = await (await call(teacherUser, 'Teacher', '/students')).json();
+    assert.equal(listed.pagination.totalStudents, 2);
+    assert.equal((await call(teacherUser, 'Teacher', '/students/' + outside)).status, 403);
+    const outsideLeave = await (await call(teacherUser, 'Teacher', '/requests/leave?studentId=' + outside)).json();
+    const outsideVisit = await (await call(teacherUser, 'Teacher', '/requests/visit?studentId=' + outside)).json();
+    assert.deepEqual(outsideLeave.data, []);
+    assert.deepEqual(outsideVisit.data, []);
+    assert.equal((await call(teacherUser, 'Teacher', '/students/' + outside + '/health-records')).status, 403);
+    assert.equal((await call(teacherUser, 'Teacher', '/students/' + fromRule + '/health-records', 'POST', {})).status, 403);
+
+    const teacherProfileData = await (await call(teacherUser, 'Teacher', profilePath)).json();
+    assert.equal(teacherProfileData.data.permissions.canAddNotes, true);
+    assert.equal(teacherProfileData.data.permissions.canEditNotes, false);
+    assert.equal((await call(teacherUser, 'Teacher', '/profiles/' + outside)).status, 403);
+    assert.equal((await call(teacherUser, 'Teacher', '/profiles/' + outside + '/attendance-report')).status, 403);
+    assert.equal((await call(teacherUser, 'Teacher', '/profiles/' + outside + '/notes', 'POST', { content: 'Denied' })).status, 403);
+    const note = await call(teacherUser, 'Teacher', profilePath + '/notes', 'POST', { content: 'Test progress note' });
+    assert.equal(note.status, 201);
+    const { note: savedNote } = await note.json();
+    assert.equal((await call(teacherUser, 'Teacher', profilePath + '/notes/' + savedNote.id, 'PUT', { content: 'Denied' })).status, 403);
+    assert.equal((await call(teacherUser, 'Teacher', profilePath + '/wallet/transactions', 'POST', { type: 'credit', amount: 1 })).status, 403);
+
     const ownRoster = await (await call(teacherUser, 'Teacher', '/teachers/my-students')).json();
     assert.deepEqual(ownRoster.students.map(student => student._id), [String(fromRule), String(manuallyAdded)]);
     const otherRoster = await (await call(otherTeacher, 'Teacher', '/teachers/my-students')).json();

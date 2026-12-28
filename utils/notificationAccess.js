@@ -4,10 +4,12 @@ import VisitRequest from '../models/VisitRequest.js';
 import Student from '../models/Student.js';
 import SubDepartment from '../models/SubDepartment.js';
 import User from '../models/User.js';
+import Teacher from '../models/Teacher.js';
+import { teacherStudentIds } from './teacherStudentScope.js';
 import { ROLES } from './roles.js';
 
 const managers = [ROLES.ADMIN, ROLES.PRINCIPAL];
-export const NOTIFICATION_ROLES = [...managers, ROLES.COORDINATOR, ROLES.PARENT, ROLES.OFFICE_STAFF];
+export const NOTIFICATION_ROLES = [...managers, ROLES.COORDINATOR, ROLES.PARENT, ROLES.OFFICE_STAFF, ROLES.TEACHER];
 const sameId = (left, right) => left && right && String(left._id || left) === String(right._id || right);
 
 const parentIsLinked = (student, user) => {
@@ -33,7 +35,7 @@ async function loadContext(notification) {
   return { student, request };
 }
 
-export async function canReceiveNotification(notification, user, context, branches) {
+export async function canReceiveNotification(notification, user, context, branches, roster) {
   const subject = context === undefined ? await loadContext(notification) : context;
   if (!subject || user.isActive === false || ['suspended', 'rejected'].includes(user.accountStatus)) return false;
   if (managers.includes(user.role)) return true;
@@ -44,6 +46,11 @@ export async function canReceiveNotification(notification, user, context, branch
     if (!student?.subDepartments?.length) return false;
     if (branches) return student.subDepartments.some(branch => branches.has(String(branch)));
     return Boolean(await SubDepartment.exists({ _id: { $in: student.subDepartments }, coordinator: user._id || user.id }));
+  }
+  if (user.role === ROLES.TEACHER) {
+    if (!student || note?.visibility === 'management') return false;
+    if (roster) return roster.has(String(student._id));
+    return Boolean(await Teacher.exists({ user: user._id || user.id, 'studentAudience.assignedStudents': student._id }));
   }
   if (user.role !== ROLES.PARENT) return false;
   if (note) return note.visibility === 'all' && parentIsLinked(student, user);
@@ -62,12 +69,16 @@ export async function notificationRecipients(notification, actorId) {
   const coordinatorIds = branches.flatMap(branch => branch.coordinator ? [branch.coordinator] : []);
   const parentIds = [student?.linkedStudent, request?.onBehalfOfParent ? null : request?.requestedBy].filter(Boolean);
   const email = !student?.linkedStudent ? student?.guardianEmail?.trim().toLowerCase() : null;
+  const teachers = student
+    ? await Teacher.find({ 'studentAudience.assignedStudents': student._id }).distinct('user') : [];
+  const roster = student ? new Set([String(student._id)]) : new Set();
   const candidates = await User.find({ isActive: { $ne: false }, $or: [
     { role: { $in: notification.kind === 'note' ? managers : [...managers, ROLES.OFFICE_STAFF] } },
     { role: ROLES.COORDINATOR, _id: { $in: [
       ...coordinatorIds, ...(notification.kind === 'visit' && request?.personToMeet ? [request.personToMeet] : [])
     ] } },
     { role: ROLES.PARENT, _id: { $in: parentIds } },
+    { role: ROLES.TEACHER, _id: { $in: teachers } },
     ...(email ? [{ role: ROLES.PARENT, email }] : [])
   ] }).select('role email isActive accountStatus').lean();
   const assigned = new Set(coordinatorIds.map(String));
@@ -75,7 +86,7 @@ export async function notificationRecipients(notification, actorId) {
     if (sameId(user, actorId)) return null;
     const coordinatorBranches = user.role === ROLES.COORDINATOR && assigned.has(String(user._id))
       ? new Set(student.subDepartments.map(String)) : undefined;
-    return await canReceiveNotification(notification, user, context, coordinatorBranches) ? user._id : null;
+    return await canReceiveNotification(notification, user, context, coordinatorBranches, roster) ? user._id : null;
   }));
   return results.filter(Boolean);
 }
@@ -114,6 +125,7 @@ export async function notificationFeed(records, user) {
   const branches = user.role === ROLES.COORDINATOR
     ? new Set((await SubDepartment.find({ coordinator: user.id }).select('_id').lean()).map(branch => String(branch._id)))
     : undefined;
+  const roster = user.role === ROLES.TEACHER ? new Set((await teacherStudentIds(user.id)).map(String)) : undefined;
   const matching = kind => records.filter(item => item.kind === kind).map(item => item.subjectId);
   const [leave, visit] = await Promise.all([
     LeaveRequest.find({ _id: { $in: matching('leave') } }).select('requestId student requestedBy onBehalfOfParent personToMeet').lean(),
@@ -135,11 +147,13 @@ export async function notificationFeed(records, user) {
       const request = requests.get(String(notice.subjectId));
       if (request) context = { request, student: students.get(String(request.student)) };
     }
-    if (!await canReceiveNotification(notice, user, context, branches)) return null;
+    if (!await canReceiveNotification(notice, user, context, branches, roster)) return null;
     const parent = user.role === ROLES.PARENT;
     let url;
     if (notice.kind === 'note') {
       url = parent ? '/parent-dashboard?tab=notes&studentId=' + notice.studentId : '/students/' + notice.studentId + '/profile#student-notes';
+    } else if (user.role === ROLES.TEACHER) {
+      url = '/students/' + context.student._id + '/profile#student-requests';
     } else {
       const filter = new URLSearchParams({ tab: parent ? 'requests' : notice.kind, requestId: context.request.requestId });
       url = (parent ? '/parent-dashboard?' : '/requests?') + filter.toString();

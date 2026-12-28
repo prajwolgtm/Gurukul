@@ -7,6 +7,8 @@ import Subject from '../models/Subject.js';
 import { auth } from '../middleware/auth.js';
 import { ROLES } from '../utils/roles.js';
 
+import { requireAssignedStudent } from '../utils/teacherStudentScope.js';
+
 const router = express.Router();
 const canManageAllExamMarks = role => [ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL].includes(role);
 
@@ -107,7 +109,7 @@ router.get('/exam/:examId', auth, async (req, res) => {
 // @route   GET /api/exam-marks/student/:studentId
 // @desc    Get all marks for a student
 // @access  Private
-router.get('/student/:studentId', auth, async (req, res) => {
+router.get('/student/:studentId', auth, requireAssignedStudent, async (req, res) => {
   if (req.user.role === ROLES.PARENT) return res.status(403).json({ success: false, message: 'Published results are available in the parent dashboard.' });
   try {
     const { studentId } = req.params;
@@ -159,7 +161,7 @@ router.get('/student/:studentId', auth, async (req, res) => {
 // @route   GET /api/exam-marks/:examId/:studentId
 // @desc    Get marks for a specific exam and student
 // @access  Private
-router.get('/:examId/:studentId', auth, async (req, res) => {
+router.get('/:examId/:studentId', auth, requireAssignedStudent, async (req, res) => {
   if (req.user.role === ROLES.PARENT) return res.status(403).json({ success: false, message: 'Published results are available in the parent dashboard.' });
   try {
     const { examId, studentId } = req.params;

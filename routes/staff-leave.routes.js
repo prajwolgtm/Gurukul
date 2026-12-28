@@ -1,6 +1,5 @@
 import express from 'express';
 import mongoose from 'mongoose';
-import crypto from 'node:crypto';
 import Student from '../models/Student.js';
 import LeaveRequest from '../models/LeaveRequest.js';
 import VisitRequest from '../models/VisitRequest.js';
@@ -9,6 +8,8 @@ import { permit } from '../middleware/rbac.js';
 import { LEAVE_CREATORS, staffStudentScope } from '../utils/leaveAccess.js';
 import { buildIndiaDateTime } from '../utils/indiaTime.js';
 import { parseVisitDetails } from '../utils/visitDetails.js';
+import { newRequestId, RequestScheduleError, saveScheduledRequest } from '../utils/studentRequestSchedule.js';
+import { notifyRequest } from '../utils/notifications.js';
 
 const router = express.Router();
 router.use(auth, permit(...LEAVE_CREATORS));
@@ -38,15 +39,17 @@ staffVisitRouter.post('/', async (req, res) => {
         !Number.isInteger(numberOfVisitors) || numberOfVisitors < 1 || numberOfVisitors > 5) {
       return res.status(400).json({ success: false, message: 'Enter a guardian name, phone and visitor count (1 to 5)' });
     }
-    const visitRequest = await VisitRequest.create({
-      requestId: `VISIT-${new Date().getFullYear()}-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+    const visitRequest = await saveScheduledRequest(new VisitRequest({
+      requestId: newRequestId('visit'),
       student: student._id, requestedBy: req.user.id, onBehalfOfParent: true,
       parentContact: { name: name.trim(), phone: phone.trim(), email: student.guardianEmail },
       visitType, preferredDate: new Date(preferredDate), preferredStartTime: startTime, preferredEndTime: endTime,
       purpose, numberOfVisitors, visitors: [{ name: name.trim(), phone: phone.trim(), relationship: 'guardian' }], ...details
-    });
+    }), 'visit');
+    await notifyRequest(visitRequest, 'visit', 'submitted', req.user.id);
     res.status(201).json({ success: true, visitRequest });
   } catch (error) {
+    if (error instanceof RequestScheduleError) return res.status(error.status).json({ success: false, message: error.message });
     res.status(error.name === 'ValidationError' ? 400 : 500).json({ success: false, message: error.name === 'ValidationError' ? error.message : 'Unable to create visit request' });
   }
 });
@@ -77,17 +80,19 @@ router.post('/', async (req, res) => {
         typeof emergencyContact?.phone !== 'string' || !emergencyContact.phone.trim() || emergencyContact.phone.length > 60) {
       return res.status(400).json({ success: false, message: 'Enter a parent/guardian name (up to 150 characters) and phone (up to 60 characters)' });
     }
-    const request = await LeaveRequest.create({
-      requestId: `LEAVE-${new Date().getFullYear()}-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+    const request = await saveScheduledRequest(new LeaveRequest({
+      requestId: newRequestId('leave'),
       student: student._id, requestedBy: req.user.id, onBehalfOfParent: true,
       parentContact: { name: emergencyContact.name.trim(), phone: emergencyContact.phone.trim(), email: student.guardianEmail },
       leaveType, startDate: new Date(startDate), endDate: new Date(endDate),
       isFullDay: true, startTime, endTime, reason,
       emergencyContact: { name: emergencyContact.name, phone: emergencyContact.phone, relationship: emergencyContact.relationship },
       status: 'pending'
-    });
+    }), 'leave');
+    await notifyRequest(request, 'leave', 'submitted', req.user.id);
     res.status(201).json({ success: true, leaveRequest: request });
   } catch (error) {
+    if (error instanceof RequestScheduleError) return res.status(error.status).json({ success: false, message: error.message });
     res.status(error.name === 'ValidationError' ? 400 : 500).json({ success: false, message: error.name === 'ValidationError' ? error.message : 'Unable to create leave request' });
   }
 });

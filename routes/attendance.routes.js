@@ -15,11 +15,14 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+import { teacherStudentIds } from '../utils/teacherStudentScope.js';
+
 const router = express.Router();
 
-router.get('/today-status', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.CARETAKER), async (req, res) => {
+router.get('/today-status', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.CARETAKER, ROLES.TEACHER), async (req, res) => {
   try {
-    res.json({ success: true, data: await loadTodayAttendance() });
+    const ids = req.user.role === ROLES.TEACHER ? await teacherStudentIds(req.user.id) : null;
+    res.json({ success: true, data: await loadTodayAttendance(undefined, ids) });
   } catch (error) {
     console.error('Today attendance dashboard:', error.message);
     res.status(500).json({ success: false, message: 'Unable to load attendance for today.' });

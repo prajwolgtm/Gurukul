@@ -14,6 +14,8 @@ import Student from '../models/Student.js';
 import { buildExamStudentQuery, getStudentSelectFields, resolveCustomStudentIds } from '../utils/studentAudience.js';
 import { ROLES } from '../utils/roles.js';
 
+import { teacherStudentIds } from '../utils/teacherStudentScope.js';
+
 const router = express.Router();
 const TEACHER_MANAGERS = [ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL];
 const TEACHING_ROLES = [ROLES.TEACHER, ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.ADMIN];
@@ -127,8 +129,7 @@ router.get('/', auth, async (req, res) => {
 
 router.get('/my-students', auth, permit(ROLES.TEACHER), async (req, res) => {
   try {
-    const teacher = await Teacher.findOne({ user: req.user.id }).select('+studentAudience').lean();
-    const students = await loadAssignedStudents(teacher?.studentAudience?.assignedStudents || []);
+    const students = await rosterQuery({ _id: { $in: await teacherStudentIds(req.user.id) } });
     res.set('Cache-Control', 'private, no-store');
     res.json({ students });
   } catch (error) {

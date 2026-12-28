@@ -12,6 +12,7 @@ import LeaveRequest from '../models/LeaveRequest.js';
 import VisitRequest from '../models/VisitRequest.js';
 import Student from '../models/Student.js';
 import SubDepartment from '../models/SubDepartment.js';
+import Teacher from '../models/Teacher.js';
 import User from '../models/User.js';
 import { notifyRequest, notifyNote } from '../utils/notifications.js';
 import { isPushEndpoint } from '../utils/pushDelivery.js';
@@ -40,6 +41,7 @@ test('notification access, note visibility and device ownership are enforced', a
     const branch = id(), student = id(), note = id();
     await SubDepartment.collection.insertOne({ _id: branch, coordinator: coordinator._id });
     const noteRow = { _id: note, visibility: 'management', content: 'Private note fixture', updatedAt: new Date() };
+    await Teacher.collection.insertOne({ user: teacher._id, studentAudience: { assignedStudents: [student] } });
     await Student.collection.insertOne({
       _id: student, fullName: 'Test Student', linkedStudent: parent._id, subDepartments: [branch], notes: [noteRow]
     });
@@ -74,7 +76,10 @@ test('notification access, note visibility and device ownership are enforced', a
     assert.equal((await call(otherCoordinator)).data.unreadCount, 0);
     assert.equal((await call(coordinator)).data.unreadCount, 3);
     assert.equal((await call(unrelatedParent)).data.unreadCount, 0);
-    assert.equal((await call(teacher)).status, 403);
+    const teacherInbox = await call(teacher);
+    assert.equal(teacherInbox.status, 200);
+    assert.equal(teacherInbox.data.unreadCount, 3);
+    assert.ok(teacherInbox.data.items.every(item => item.url === '/students/' + student + '/profile#student-requests'));
     assert.equal((await call(office)).data.unreadCount, 3);
     const leaveAlert = await Notification.findOne({ recipient: admin._id, kind: 'leave' }).lean();
     const leaveDetails = await authorizedPushDetails(leaveAlert, admin);
@@ -98,6 +103,7 @@ test('notification access, note visibility and device ownership are enforced', a
 
     await notifyNote({ _id: student }, noteRow, 'added', admin._id);
     assert.equal((await call(parent)).data.items.length, 1);
+    assert.equal((await call(teacher)).data.items.some(item => item.title.includes('note')), false);
     assert.equal((await call(coordinator)).data.items.filter(item => item.title.includes('note')).length, 1);
     assert.equal((await call(office)).data.items.some(item => item.title.includes('note')), false);
     await Student.collection.updateOne({ _id: student }, { $set: { 'notes.0.visibility': 'all' } });
@@ -114,6 +120,13 @@ test('notification access, note visibility and device ownership are enforced', a
     assert.equal(await authorizedPushDetails(noteAlert, parent), null);
     await SubDepartment.collection.updateOne({ _id: branch }, { $set: { coordinator: otherCoordinator._id } });
     assert.equal((await call(coordinator)).data.items.length, 0);
+
+    assert.ok((await call(teacher)).data.items.some(item => item.title === 'Student note updated'));
+    const teacherNotice = await Notification.findOne({ recipient: teacher._id, kind: 'leave' }).lean();
+    assert.ok(await authorizedPushDetails(teacherNotice, teacher));
+    await Teacher.collection.updateOne({ user: teacher._id }, { $set: { 'studentAudience.assignedStudents': [] } });
+    assert.deepEqual((await call(teacher)).data.items, []);
+    assert.equal(await authorizedPushDetails(teacherNotice, teacher), null);
 
     const keys = { p256dh: Buffer.alloc(65).toString('base64url'), auth: Buffer.alloc(16).toString('base64url') };
     const endpoint = 'https://fcm.googleapis.com/fcm/send/sample';

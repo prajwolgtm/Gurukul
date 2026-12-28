@@ -14,6 +14,12 @@ import VisitRequest from '../models/VisitRequest.js';
 import Department from '../models/Department.js';
 import SubDepartment from '../models/SubDepartment.js';
 
+import { teacherStudentIds } from '../utils/teacherStudentScope.js';
+
+import { buildExamStudentQuery } from '../utils/studentAudience.js';
+import { loadReportEntries } from '../utils/resultReportData.js';
+import { buildResultReport, resultPublicationDate } from '../utils/resultReport.js';
+
 const router = express.Router();
 
 // @route   GET /api/dashboard/summary
@@ -25,6 +31,10 @@ router.get('/summary', auth, async (req, res) => {
     const { academicYear } = req.query;
     const userRole = req.user.role;
     const userId = req.user.id;
+    const teacher = userRole === ROLES.TEACHER;
+    const assignedIds = teacher ? await teacherStudentIds(userId) : [];
+    const roster = teacher ? { _id: { $in: assignedIds } } : {};
+    const studentRecords = teacher ? { student: { $in: assignedIds } } : {};
     
     // Use provided academic year or default to current
     const selectedYear = academicYear && academicYear !== 'all' 
@@ -36,10 +46,10 @@ router.get('/summary', auth, async (req, res) => {
     // Build base query for exams
     // Exam model has academicYear as direct field (not in academicInfo)
     // Also check if examDate falls within the academic year if academicYear is missing
-    let allExams = await Exam.find({});
+    const allExams = await Exam.find(teacher ? { isDeleted: { $ne: true } } : {});
     
     // Filter exams by academic year (either from academicYear field or derived from examDate)
-    const exams = allExams.filter(exam => {
+    let exams = allExams.filter(exam => {
       if (exam.academicYear) {
         return exam.academicYear === selectedYear;
       }
@@ -50,6 +60,12 @@ router.get('/summary', auth, async (req, res) => {
       }
       return false;
     });
+    if (teacher) {
+      const matches = assignedIds.length ? await Promise.all(exams.map(exam =>
+        Student.exists({ $and: [roster, buildExamStudentQuery(exam)] })
+      )) : [];
+      exams = exams.filter((_, index) => matches[index]);
+    }
     const examIds = exams.map(e => e._id);
 
     // Exam Statistics
@@ -63,20 +79,21 @@ router.get('/summary', auth, async (req, res) => {
 
     const [studentsByDept, graduatedStudents] = await Promise.all([
       Student.aggregate([
-        { $match: { isActive: true, status: 'active' } },
+        { $match: { ...roster, isActive: true, status: 'active' } },
         { $group: { _id: { $ifNull: ['$department', null] }, count: { $sum: 1 } } },
         { $lookup: { from: 'departments', localField: '_id', foreignField: '_id', as: 'deptInfo' } },
         { $unwind: { path: '$deptInfo', preserveNullAndEmptyArrays: true } },
         { $project: { department: '$deptInfo.name', count: 1 } }
       ]),
-      Student.countDocuments({ status: 'graduated' })
+      Student.countDocuments({ ...roster, status: 'graduated' })
     ]);
     const activeStudents = studentsByDept.reduce((total, row) => total + row.count, 0);
-    const totalStudents = activeStudents + graduatedStudents;
+    const totalStudents = teacher ? await Student.countDocuments(roster) : activeStudents + graduatedStudents;
 
     // Class Statistics (filtered by academic year)
     const classQuery = {
-      'academicInfo.academicYear': selectedYear
+      'academicInfo.academicYear': selectedYear,
+      ...(teacher && { 'students.student': { $in: assignedIds }, isDeleted: { $ne: true } })
     };
     
     // Note: SubjectClass uses academicInfo.academicYear, Exam uses academicYear directly
@@ -93,6 +110,13 @@ router.get('/summary', auth, async (req, res) => {
           'academicInfo.academicYear': selectedYear
         }
       },
+      ...(teacher ? [
+        { $match: { 'attendance.student': { $in: assignedIds }, isDeleted: { $ne: true }, sessionStatus: 'completed' } },
+        { $set: { attendance: { $filter: {
+          input: { $ifNull: ['$attendance', []] },
+          as: 'row', cond: { $in: ['$$row.student', assignedIds] }
+        } } } }
+      ] : []),
       {
         $group: {
           _id: null,
@@ -129,7 +153,7 @@ router.get('/summary', auth, async (req, res) => {
       totalAbsent: 0
     };
 
-    const attendanceRate = attendance.totalSessions > 0
+    const attendanceRate = (attendance.totalPresent + attendance.totalAbsent) > 0
       ? Math.round((attendance.totalPresent / (attendance.totalPresent + attendance.totalAbsent)) * 100)
       : 0;
 
@@ -168,26 +192,9 @@ router.get('/summary', auth, async (req, res) => {
           { personToMeet: userId }
         ];
       }
-    } else if (userRole === ROLES.TEACHER) {
-      const teacher = await User.findById(userId);
-      const teacherAssignments = teacher?.activeTeachingAssignments || [];
-      if (teacherAssignments.length > 0) {
-        const assignedBatchIds = teacher.assignedBatches;
-        const assignedDepartmentIds = teacher.assignedDepartments;
-        const assignedSubDepartmentIds = teacher.assignedSubDepartments;
-        const students = await Student.find({
-          $or: [
-            { department: { $in: assignedDepartmentIds } },
-            { subDepartments: { $in: assignedSubDepartmentIds } },
-            { batches: { $in: assignedBatchIds } }
-          ]
-        }).select('_id');
-        leaveQuery.student = { $in: students.map(s => s._id) };
-        visitQuery.$or = [
-          { student: { $in: students.map(s => s._id) } },
-          { personToMeet: userId }
-        ];
-      }
+    } else if (teacher) {
+      leaveQuery = studentRecords;
+      visitQuery = studentRecords;
     }
 
     // Get all requests first, then filter by academic year
@@ -226,7 +233,7 @@ router.get('/summary', auth, async (req, res) => {
       accountStatus: 'verified',
       isActive: true
     };
-    const totalTeachers = await User.countDocuments(teacherQuery);
+    const totalTeachers = teacher ? undefined : await User.countDocuments(teacherQuery);
 
     // Recent Activity
     const recentExams = await Exam.find({ _id: { $in: examIds } })
@@ -235,18 +242,27 @@ router.get('/summary', auth, async (req, res) => {
       .limit(5)
       .select('name examName subject subjects examType examDate status academicYear');
 
-    const recentResults = await ExamResult.find({
-      exam: { $in: examIds },
-      'result.isPublished': true
-    })
-      .populate('exam', 'examName subject')
-      .populate('student', 'personalInfo.fullName studentId')
-      .sort({ 'result.publishedAt': -1 })
-      .limit(5);
+    const recentResults = teacher ? (await loadReportEntries({ ...studentRecords, exam: { $in: examIds } }, true))
+      .sort((a, b) => new Date(resultPublicationDate(b.exam, b) || b.exam.examDate || 0) -
+        new Date(resultPublicationDate(a.exam, a) || a.exam.examDate || 0))
+      .slice(0, 5)
+      .map(entry => ({
+        id: entry._id, studentName: entry.student.fullName,
+        examName: entry.exam.name || entry.exam.examName,
+        percentage: buildResultReport(entry.exam, entry).percentage
+      }))
+      : (await ExamResult.find({ exam: { $in: examIds }, 'result.isPublished': true })
+        .populate('exam', 'examName subject')
+        .populate('student', 'personalInfo.fullName studentId')
+        .sort({ 'result.publishedAt': -1 })
+        .limit(5)).map(result => ({
+          id: result._id, studentName: result.student?.personalInfo?.fullName,
+          examName: result.exam?.examName, subject: result.exam?.subject, percentage: result.result?.finalPercentage
+        }));
 
     // Subject Performance
     const subjectStats = await ExamResult.aggregate([
-      { $match: { exam: { $in: examIds }, 'attendance.status': 'present' } },
+      { $match: { ...studentRecords, exam: { $in: examIds }, 'attendance.status': 'present' } },
       { $lookup: { from: 'exams', localField: 'exam', foreignField: '_id', as: 'examInfo' } },
       { $unwind: '$examInfo' },
       {
@@ -308,13 +324,7 @@ router.get('/summary', auth, async (req, res) => {
           status: exam.status || 'draft',
           startDate: exam.examDate || exam.schedule?.startDate
         })),
-        results: recentResults.map(result => ({
-          id: result._id,
-          studentName: result.student?.personalInfo?.fullName,
-          examName: result.exam?.examName,
-          subject: result.exam?.subject,
-          percentage: result.result?.finalPercentage
-        }))
+        results: recentResults
       },
       subjectPerformance: subjectStats.map(stat => ({
         subject: stat._id,

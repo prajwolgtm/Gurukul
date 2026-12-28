@@ -45,17 +45,19 @@ export async function loadStudentWellness(student, now = new Date()) {
   };
 }
 
-export async function loadTodayAttendance(now = new Date()) {
+export async function loadTodayAttendance(now = new Date(), studentIds = null) {
   const { date, start, end } = attendanceDay(now);
+  const studentScope = studentIds ? { _id: { $in: studentIds } } : {};
+  const recordScope = studentIds ? { student: { $in: studentIds } } : {};
   const [students, today, priorSick, approved] = await Promise.all([
-    Student.find(activeStudent).select('fullName admissionNo attendanceWellness').sort({ fullName: 1, _id: 1 }).lean(),
-    DailyAttendance.find({ ...validAttendance, attendanceDate: { $gte: start, $lt: end } })
+    Student.find({ ...activeStudent, ...studentScope }).select('fullName admissionNo attendanceWellness').sort({ fullName: 1, _id: 1 }).lean(),
+    DailyAttendance.find({ ...validAttendance, ...recordScope, attendanceDate: { $gte: start, $lt: end } })
       .select('student attendanceDate sessions lastSickMarkedAt').lean(),
     DailyAttendance.aggregate([
-      { $match: { ...validAttendance, lastSickMarkedAt: { $exists: true } } },
+      { $match: { ...validAttendance, ...recordScope, lastSickMarkedAt: { $exists: true } } },
       { $group: { _id: '$student', lastSickMarkedAt: { $max: '$lastSickMarkedAt' } } }
     ]),
-    LeaveRequest.find({ status: 'approved', startDate: { $lt: end }, endDate: { $gte: start } })
+    LeaveRequest.find({ ...recordScope, status: 'approved', startDate: { $lt: end }, endDate: { $gte: start } })
       .select('student startDate endDate').lean()
   ]);
   const sickByStudent = new Map(priorSick.map(row => [String(row._id), row.lastSickMarkedAt]));

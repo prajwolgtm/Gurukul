@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import router from '../routes/requests.routes.js';
 import examRouter from '../routes/exam-management.routes.js';
 import Subject from '../models/Subject.js';
@@ -20,7 +20,7 @@ import { requestParentContact } from '../utils/leaveAccess.js';
 
 test('staff can request for parents without bypassing scope, approval or parent isolation', async () => {
   process.env.JWT_SECRET = 'isolated-test-secret';
-  const mongo = await MongoMemoryServer.create();
+  const mongo = await MongoMemoryReplSet.create();
   let server;
   try {
     await mongoose.connect(mongo.getUri(), { autoIndex: false });
@@ -54,14 +54,21 @@ test('staff can request for parents without bypassing scope, approval or parent 
     const list = await call('Coordinator', '/leave/on-behalf/students', undefined, coordinator);
     assert.deepEqual(list.body.students.map(s => s._id), [String(student)]);
     assert.equal((await call('Admin', '/leave/on-behalf/students?search=.*')).body.students.length, 0);
-    for (const [role, actor] of [['Admin', admin], ['Principal', principal], ['Coordinator', coordinator]]) {
-      const result = await call(role, '/leave/on-behalf', payload, actor);
+    const initialRequests = [['Admin', admin], ['Principal', principal], ['Coordinator', coordinator]];
+    for (const [index, [role, actor]] of initialRequests.entries()) {
+      const result = await call(role, '/leave/on-behalf', {
+        ...payload, startDate: '2099-01-0' + (index * 2 + 1), endDate: '2099-01-0' + (index * 2 + 2)
+      }, actor);
       assert.equal(result.status, 201, JSON.stringify(result.body));
       assert.equal(result.body.leaveRequest.status, 'pending');
       assert.equal(result.body.leaveRequest.requestedBy, String(actor));
       assert.equal(result.body.leaveRequest.qrPass?.qrData, null);
       assert.equal(requestParentContact(result.body.leaveRequest).name, 'Actual Parent');
     }
+    assert.equal((await call('Admin', '/leave/on-behalf', payload, admin)).status, 409);
+    const parallelPayload = { ...payload, studentId: String(other) };
+    const overlapResponses = await Promise.all([call('Admin', '/leave/on-behalf', parallelPayload, admin), call('Principal', '/leave/on-behalf', parallelPayload, principal)]);
+    assert.deepEqual(overlapResponses.map(response => response.status).sort(), [201, 409]);
     const owned = await call('Parent', '/leave', undefined, parent);
     assert.equal(owned.body.data.length, 3);
     assert.equal((await call('Parent', '/leave', undefined, otherParent)).body.data.length, 0);
@@ -74,7 +81,7 @@ test('staff can request for parents without bypassing scope, approval or parent 
     assert.equal(approved.qrPass.entryTime, null);
     const parentView = await call('Parent', '/leave', undefined, parent);
     assert.ok(parentView.body.data.find(r => r.id === requestId).qrPass.qrData);
-    const parentCreated = await call('Parent', '/leave', { ...payload, studentId: String(other) }, parent);
+    const parentCreated = await call('Parent', '/leave', { ...payload, startDate: '2099-01-10', endDate: '2099-01-11', studentId: String(other) }, parent);
     assert.equal(parentCreated.status, 201, JSON.stringify(parentCreated.body));
     const ownRequest = await LeaveRequest.findById(parentCreated.body.leaveRequest.id);
     assert.equal(String(ownRequest.student), String(student));
@@ -95,7 +102,8 @@ test('staff can request for parents without bypassing scope, approval or parent 
     assert.equal((await call('Security', '/visit/on-behalf', visit)).status, 403);
     assert.equal((await call('Coordinator', '/visit/on-behalf', { ...visit, studentId: String(other) }, coordinator)).status, 403);
     assert.equal((await call('Admin', '/visit/on-behalf', { ...visit, endTime: '09:00' })).status, 400);
-    const created = await call('Coordinator', '/visit/on-behalf', visit, coordinator);
+    assert.equal((await call('Coordinator', '/visit/on-behalf', visit, coordinator)).status, 409);
+    const created = await call('Coordinator', '/visit/on-behalf', { ...visit, preferredDate: '2099-01-12' }, coordinator);
     assert.equal(created.status, 201, JSON.stringify(created.body));
     assert.equal(created.body.visitRequest.status, 'pending');
     const visitId = created.body.visitRequest._id;
@@ -105,7 +113,7 @@ test('staff can request for parents without bypassing scope, approval or parent 
     assert.ok(visits.body.data.find(item => item.id === visitId)?.qrPass?.qrData);
     assert.equal((await call('Parent', '/visit', undefined, otherParent)).body.data.length, 0);
     const parentVisit = await call('Parent', '/visit', {
-      visitType: 'meet_student', preferredDate: '2099-01-02', purpose: 'Visit child',
+      visitType: 'meet_student', preferredDate: '2099-01-13', purpose: 'Visit child',
       preferredStartTime: '09:00', preferredEndTime: '10:00',
       visitors: [{ name: 'Parent', relationship: 'parent' }]
     }, parent);
@@ -113,7 +121,7 @@ test('staff can request for parents without bypassing scope, approval or parent 
     const pendingVisit = parentVisit.body.visitRequest.id;
     assert.equal((await call('Admin', `/visit/${pendingVisit}/review`, { action: 'approve' }, admin, 'PUT')).status, 400);
     assert.equal((await call('Admin', `/visit/${pendingVisit}/review`, { action: 'approve', approvedStartTime: '12:00', approvedEndTime: '13:00' }, admin, 'PUT')).status, 200);
-    const detailed = { ...visit, meetingTargets: ['veda_office','student'], visitReason: 'regular',
+    const detailed = { ...visit, preferredDate: '2099-01-14', meetingTargets: ['veda_office','student'], visitReason: 'regular',
       visitors: [{name:'Parent One'}, {name:'Parent Two'}], wantsShortOuting: true, vehicleDetails: 'TEST 123' };
     assert.equal((await call('Coordinator','/visit/on-behalf',{...detailed,visitors:[]},coordinator)).status,400);
     const detailedResult = await call('Coordinator','/visit/on-behalf',detailed,coordinator);
@@ -141,7 +149,12 @@ test('staff can request for parents without bypassing scope, approval or parent 
     assert.equal((await call('Parent','/gate/history',undefined,otherParent)).body.total,0);
     assert.ok((await call('Parent','/gate/history',undefined,parent)).body.data.some(r=>r.id===detailedId));
     assert.equal((await call('Teacher','/gate/history')).status,403);
-    await call('Security', `/gate/visit/${detailedId}/checkout`, {}, actors.Security, 'PUT');
+    assert.equal((await call('Security', `/gate/visit/${detailedId}/checkout`, {}, actors.Security, 'PUT')).status, 200);
+    const completed = await call('Parent', '/visit?status=completed', undefined, parent);
+    const completedVisit = completed.body.data.find(item => item.id === detailedId);
+    assert.equal(completedVisit.status, 'completed');
+    assert.equal(completedVisit.qrPass.qrData, null);
+    assert.equal(completedVisit.qrPass.childReturnPass, null);
     const gateAlerts = await Notification.find({ recipient: actors['Office Staff'], action: /^gate_/ }).lean();
     assert.ok(gateAlerts.some(row => row.action === 'gate_exited_together'));
     assert.ok(gateAlerts.some(row => row.action === 'gate_exited'));
@@ -177,6 +190,9 @@ test('staff can request for parents without bypassing scope, approval or parent 
     const reissue = `/gate/leave/${ownRequest._id}/reissue-return`;
     assert.equal((await call('Security', reissue, {}, actors.Security, 'PUT')).status, 403);
     assert.equal((await call('Office Staff', `/leave/${ownRequest._id}/review`, { action: 'approve' }, actors['Office Staff'], 'PUT')).status, 403);
+    const lateOverlap = await call('Admin', '/leave/on-behalf', { ...payload, startDate: '2099-02-01', endDate: '2099-02-02' }, admin);
+    assert.equal(lateOverlap.status, 409);
+    assert.match(lateOverlap.body.message, /already out/);
     const renewed = await call('Office Staff', reissue, {}, actors['Office Staff'], 'PUT');
     assert.equal(renewed.status, 200, JSON.stringify(renewed.body));
     const replacement = renewed.body.qrPass.childReturnPass.qrData;

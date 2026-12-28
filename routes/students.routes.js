@@ -7,6 +7,10 @@ import Batch from '../models/Batch.js';
 import { auth } from '../middleware/auth.js';
 import { ROLES } from '../utils/roles.js';
 
+import { requireAssignedStudent, teacherStudentIds } from '../utils/teacherStudentScope.js';
+
+import { getStudentSelectFields } from '../utils/studentAudience.js';
+
 const router = express.Router();
 
 // @route   GET /api/students
@@ -39,6 +43,7 @@ router.get('/', auth, async (req, res) => {
 
     // Build query - exclude leftout students by default
     let query = { isActive: true };
+    if (req.user.role === ROLES.TEACHER) query._id = { $in: await teacherStudentIds(req.user.id) };
     
     // Apply status filter if specified
     if (status && status !== 'all') {
@@ -174,6 +179,7 @@ router.get('/', auth, async (req, res) => {
       // Convert aggregation results back to Mongoose documents for population
       const studentIds = students.map(s => s._id);
       const populatedStudents = await Student.find({ _id: { $in: studentIds } })
+        .select(req.user.role === ROLES.TEACHER ? getStudentSelectFields : '')
         .populate([
           { path: 'department', select: 'name code' },
           { path: 'subDepartments', select: 'name code' },
@@ -206,6 +212,7 @@ router.get('/', auth, async (req, res) => {
 
     // Regular sorting for other fields
     const options = {
+      ...(req.user.role === ROLES.TEACHER && { select: getStudentSelectFields }),
       page: parseInt(page),
       limit: parseInt(limit),
       sort: { [['fullName', 'fatherName', 'status'].includes(sortBy) ? sortBy : 'admissionNo']: sortOrder === 'desc' ? -1 : 1, _id: 1 },
@@ -243,9 +250,10 @@ router.get('/', auth, async (req, res) => {
 // @route   GET /api/students/:id
 // @desc    Get single student by ID
 // @access  Private
-router.get('/:id', auth, async (req, res) => {
+router.get('/:id', auth, requireAssignedStudent, async (req, res) => {
   try {
     const student = await Student.findById(req.params.id)
+      .select(req.user.role === ROLES.TEACHER ? getStudentSelectFields : '')
       .populate('department', 'name code')
       .populate('subDepartments', 'name code')
       .populate('batches', 'name code academicYear');
@@ -877,15 +885,16 @@ router.post('/bulk-upload', auth, async (req, res) => {
 // @access  Private
 router.get('/stats/overview', auth, async (req, res) => {
   try {
+    const scope = req.user.role === ROLES.TEACHER ? { _id: { $in: await teacherStudentIds(req.user.id) } } : {};
     const stats = await Promise.all([
-      Student.countDocuments({ status: 'active' }),
-      Student.countDocuments({ status: 'graduated' }),
-      Student.countDocuments({ status: 'transferred' }),
-      Student.countDocuments({ status: 'leftout' }),
-      Student.countDocuments({ status: 'Completed Moola' }),
-      Student.countDocuments({ status: 'Post Graduated' }),
+      Student.countDocuments({ ...scope, status: 'active' }),
+      Student.countDocuments({ ...scope, status: 'graduated' }),
+      Student.countDocuments({ ...scope, status: 'transferred' }),
+      Student.countDocuments({ ...scope, status: 'leftout' }),
+      Student.countDocuments({ ...scope, status: 'Completed Moola' }),
+      Student.countDocuments({ ...scope, status: 'Post Graduated' }),
       Student.aggregate([
-        { $match: { status: 'active' } },
+        { $match: { ...scope, status: 'active' } },
         { $group: { _id: '$department', count: { $sum: 1 } } },
         { $lookup: { from: 'departments', localField: '_id', foreignField: '_id', as: 'department' } },
         { $unwind: '$department' },
@@ -920,7 +929,7 @@ router.get('/stats/overview', auth, async (req, res) => {
 // @route   GET /api/students/:id/health-records
 // @desc    Get health records for a student
 // @access  Private
-router.get('/:id/health-records', auth, async (req, res) => {
+router.get('/:id/health-records', auth, requireAssignedStudent, async (req, res) => {
   try {
     const student = await Student.findById(req.params.id).select('fullName admissionNo healthRecords latestHealth');
     if (!student) {
@@ -957,6 +966,9 @@ router.get('/:id/health-records', auth, async (req, res) => {
 // @access  Private (Admin / Principal / Coordinator / Caretaker)
 router.post('/:id/health-records', auth, async (req, res) => {
   try {
+    if (![ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR, ROLES.CARETAKER].includes(req.user.role)) {
+      return res.status(403).json({ success: false, message: 'You cannot edit student health records.' });
+    }
     const { user } = req;
     const {
       date,

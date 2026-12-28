@@ -25,7 +25,7 @@ test('student listing filters, searches and sorts before pagination', async () =
     const list = async query => {
       let result;
       let status = 200;
-      await handler({ query }, { status(code) { status = code; return this; }, json(body) { result = body; } });
+      await handler({ query, user: { role: 'Admin' } }, { status(code) { status = code; return this; }, json(body) { result = body; } });
       return { ...result, statusCode: status };
     };
     assert.deepEqual((await list({})).students.map(s => s.admissionNo), ['1/2024', '2/2025', '10/2025']);

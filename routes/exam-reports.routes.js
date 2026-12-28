@@ -14,6 +14,8 @@ import { buildReportExamQuery, buildResultReport } from '../utils/resultReport.j
 import { loadReportEntries, examReportResponse } from '../utils/resultReportData.js';
 import { sendReportPdf } from '../utils/sendReportPdf.js';
 
+import { requireAssignedStudent, teacherStudentIds } from '../utils/teacherStudentScope.js';
+
 const router = express.Router();
 const hasTeacherExamAccess = (exam, userId) => {
   const id = userId.toString();
@@ -66,7 +68,7 @@ router.put('/exam/:examId/publish', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR,
 });
 
 // 👤 GET /api/exam-reports/student/:studentId - Student performance report
-router.get('/student/:studentId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.HOD, ROLES.TEACHER, ROLES.STUDENT, ROLES.OFFICE_STAFF), async (req, res) => {
+router.get('/student/:studentId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.HOD, ROLES.TEACHER, ROLES.STUDENT, ROLES.OFFICE_STAFF), requireAssignedStudent, async (req, res) => {
   try {
     const { academicYear, subject, examType, includeUnpublished = 'false' } = req.query;
 
@@ -396,6 +398,8 @@ router.get('/top-performers', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES
       isDeleted: false
     };
 
+    if (req.user.role === ROLES.TEACHER) query.student = { $in: await teacherStudentIds(req.user.id) };
+
     // Add filters
     if (examId) {
       query.exam = examId;
@@ -505,6 +509,8 @@ router.get('/defaulters', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRI
     let query = { 
       isDeleted: false
     };
+
+    if (req.user.role === ROLES.TEACHER) query.student = { $in: await teacherStudentIds(req.user.id) };
 
     // Add attendance filter
     if (includeAbsent === 'true') {
@@ -627,6 +633,7 @@ router.get('/dashboard', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRIN
     });
 
     const examIds = exams.map(e => e._id);
+    const roster = req.user.role === ROLES.TEACHER ? { student: { $in: await teacherStudentIds(req.user.id) } } : {};
 
     // Get upcoming exams with populated subjects
     const upcomingExamsQuery = Exam.findUpcomingExams(30);
@@ -637,6 +644,7 @@ router.get('/dashboard', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRIN
 
     // Get recent results
     const recentResults = await ExamResult.find({
+      ...roster,
       exam: { $in: examIds },
       'result.isPublished': true,
       isDeleted: false
@@ -654,11 +662,13 @@ router.get('/dashboard', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRIN
 
     // Get total students and results
     const totalResults = await ExamResult.countDocuments({
+      ...roster,
       exam: { $in: examIds },
       isDeleted: false
     });
 
     const publishedResults = await ExamResult.countDocuments({
+      ...roster,
       exam: { $in: examIds },
       'result.isPublished': true,
       isDeleted: false
@@ -666,7 +676,7 @@ router.get('/dashboard', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRIN
 
     // Subject-wise performance
     const subjectStats = await ExamResult.aggregate([
-      { $match: { exam: { $in: examIds }, 'attendance.status': 'present', isDeleted: false } },
+      { $match: { ...roster, exam: { $in: examIds }, 'attendance.status': 'present', isDeleted: false } },
       { $lookup: { from: 'exams', localField: 'exam', foreignField: '_id', as: 'examInfo' } },
       { $unwind: '$examInfo' },
       {
@@ -778,10 +788,11 @@ router.get('/pdf/subject/:examId/:subjectId', auth, permit(...pdfStaff), async (
   }
 });
 
-router.get('/pdf/student/:studentId', auth, permit(...pdfStaff, ROLES.STUDENT), async (req, res) => {
+router.get('/pdf/student/:studentId', auth, permit(...pdfStaff, ROLES.STUDENT), requireAssignedStudent, async (req, res) => {
   try {
     const { studentId } = req.params;
     const family = req.user.role === ROLES.STUDENT;
+    const assignedTeacher = req.user.role === ROLES.TEACHER;
     if (family && req.user.linkedStudent?.toString() !== studentId) return res.status(403).json({ success: false, message: 'You can only view your linked student report.' });
     if (!mongoose.isValidObjectId(studentId)) return res.status(400).json({ success: false, message: 'Invalid student ID' });
     const student = await Student.findById(studentId).populate('department', 'name code').populate('subDepartments', 'name code');
@@ -790,8 +801,8 @@ router.get('/pdf/student/:studentId', auth, permit(...pdfStaff, ROLES.STUDENT), 
       .filter(key => typeof req.query[key] === 'string' && req.query[key].trim() && !['undefined', 'null'].includes(req.query[key]))
       .map(key => [key, req.query[key].trim()]));
     const exams = await Exam.find(buildReportExamQuery(filters)).populate('subjects.subject', 'name code');
-    const permitted = exams.filter(exam => canReadExam(exam, req.user));
-    const entries = await loadReportEntries({ student: studentId, exam: { $in: permitted.map(exam => exam._id) } }, family);
+    const permitted = exams.filter(exam => assignedTeacher || canReadExam(exam, req.user));
+    const entries = await loadReportEntries({ student: studentId, exam: { $in: permitted.map(exam => exam._id) } }, family || assignedTeacher);
     if (!entries.length) return res.status(404).json({ success: false, message: 'No available results match the selected exam or term.' });
     entries.sort((a, b) => new Date(a.exam.examDate || 0) - new Date(b.exam.examDate || 0));
     await sendReportPdf(res, 'student-progress-report.pdf', output => generateStudentMarksheet(student, {}, entries, output));

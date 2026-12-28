@@ -16,6 +16,8 @@ import { staffStudentScope } from '../utils/leaveAccess.js';
 import { loadStudentWellness, WELLNESS_ROLES } from '../utils/todayAttendance.js';
 import { writeStudentProfiles } from '../utils/studentProfilePdf.js';
 
+import { requireAssignedStudent } from '../utils/teacherStudentScope.js';
+
 const router = express.Router();
 
 const STAFF_VIEW_ROLES = [
@@ -35,6 +37,8 @@ const NOTE_MANAGER_ROLES = [
   ROLES.HOD,
   ROLES.TEACHER
 ];
+
+const NOTE_EDIT_ROLES = NOTE_MANAGER_ROLES.filter(role => role !== ROLES.TEACHER);
 
 const NOTE_DELETE_ROLES = [
   ROLES.ADMIN,
@@ -384,7 +388,7 @@ router.post('/:studentId/mark-well', auth, permit(...WELLNESS_ROLES), async (req
 });
 
 // GET /api/student-profile/:studentId
-router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), async (req, res) => {
+router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), requireAssignedStudent, async (req, res) => {
   try {
     const { studentId } = req.params;
     const userId = req.user.id;
@@ -552,7 +556,7 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), async (req, res) =>
         },
         permissions: {
           canAddNotes: NOTE_MANAGER_ROLES.includes(req.user.role),
-          canEditNotes: NOTE_MANAGER_ROLES.includes(req.user.role),
+          canEditNotes: NOTE_EDIT_ROLES.includes(req.user.role),
           canDeleteNotes: NOTE_DELETE_ROLES.includes(req.user.role)
         }
       }
@@ -568,7 +572,7 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), async (req, res) =>
 });
 
 // GET /api/student-profile/:studentId/attendance-report
-router.get('/:studentId/attendance-report', auth, permit(...STAFF_VIEW_ROLES), async (req, res) => {
+router.get('/:studentId/attendance-report', auth, permit(...STAFF_VIEW_ROLES), requireAssignedStudent, async (req, res) => {
   try {
     const { studentId } = req.params;
     const { from, to } = req.query;
@@ -702,7 +706,7 @@ router.get('/:studentId/attendance-report', auth, permit(...STAFF_VIEW_ROLES), a
 });
 
 // POST /api/student-profile/:studentId/notes
-router.post('/:studentId/notes', auth, permit(...NOTE_MANAGER_ROLES), async (req, res) => {
+router.post('/:studentId/notes', auth, permit(...NOTE_MANAGER_ROLES), requireAssignedStudent, async (req, res) => {
   try {
     const { studentId } = req.params;
     const { title, content, category = 'general', visibility = 'staff' } = req.body;
@@ -735,8 +739,10 @@ router.post('/:studentId/notes', auth, permit(...NOTE_MANAGER_ROLES), async (req
       updatedAt: new Date()
     };
 
-    student.notes.unshift(note);
-    await student.save();
+    await Student.updateOne({ _id: student._id }, {
+      $push: { notes: { $each: [note], $position: 0 } },
+      $set: { updatedAt: note.createdAt }
+    }, { runValidators: true }).orFail();
     await notifyNote(student, note, 'added', req.user.id);
 
     res.status(201).json({
@@ -755,7 +761,7 @@ router.post('/:studentId/notes', auth, permit(...NOTE_MANAGER_ROLES), async (req
 });
 
 // POST /api/student-profile/:studentId/wallet/transactions
-router.post('/:studentId/wallet/transactions', auth, permit(...NOTE_MANAGER_ROLES), async (req, res) => {
+router.post('/:studentId/wallet/transactions', auth, permit(...NOTE_EDIT_ROLES), async (req, res) => {
   try {
     const { studentId } = req.params;
     const { type, amount, source, creditRemark, debitRemark, reference } = req.body;
@@ -895,7 +901,7 @@ router.put('/:studentId/wallet/transactions/:txId', auth, permit(...WALLET_EDIT_
 });
 
 // PUT /api/student-profile/:studentId/notes/:noteId
-router.put('/:studentId/notes/:noteId', auth, permit(...NOTE_MANAGER_ROLES), async (req, res) => {
+router.put('/:studentId/notes/:noteId', auth, permit(...NOTE_EDIT_ROLES), async (req, res) => {
   try {
     const { studentId, noteId } = req.params;
     const { title, content, category, visibility } = req.body;

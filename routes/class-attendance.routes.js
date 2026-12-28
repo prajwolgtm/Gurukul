@@ -7,6 +7,8 @@ import ClassAttendance from '../models/ClassAttendance.js';
 import Student from '../models/Student.js';
 import mongoose from 'mongoose';
 
+import { requireAssignedStudent } from '../utils/teacherStudentScope.js';
+
 const router = express.Router();
 
 // ==================== SIMPLIFIED CLASS ATTENDANCE APIS ====================
@@ -508,7 +510,7 @@ router.get('/class/:classId', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINC
 });
 
 // 📊 GET /api/class-attendance/student/:studentId - Get student's class attendance
-router.get('/student/:studentId', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES.ADMIN, ROLES.COORDINATOR), async (req, res) => {
+router.get('/student/:studentId', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES.ADMIN, ROLES.COORDINATOR), requireAssignedStudent, async (req, res) => {
   try {
     const {
       classId,

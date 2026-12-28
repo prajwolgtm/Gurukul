@@ -19,6 +19,9 @@ import { parentLeaveScope, requestParentContact, staffStudentScope } from '../ut
 import { parseVisitDetails } from '../utils/visitDetails.js';
 import gateHistoryRouter from './gate-history.routes.js';
 
+import { newRequestId, requestCompleted, RequestScheduleError, saveScheduledRequest, saveStudentGateMovement } from '../utils/studentRequestSchedule.js';
+import { teacherStudentIds } from '../utils/teacherStudentScope.js';
+
 const router = express.Router();
 router.use('/gate/history', gateHistoryRouter);
 router.use('/leave/on-behalf', staffLeaveRouter);
@@ -56,6 +59,7 @@ const getVisitGateWindow = (request) => {
 };
 
 const getVisitGateStatus = (request) => {
+  if (requestCompleted(request, 'visit')) return 'completed';
   if (!request?.qrPass?.entryTime) return 'awaiting_visit_entry';
   if (request.wantsShortOuting) {
     if (!request.qrPass.childExitApprovedAt) return 'visitor_inside_waiting_child_exit_approval';
@@ -69,9 +73,10 @@ const getVisitGateStatus = (request) => {
 const getVisitQrPassResponse = (request) => {
   const qrPass = request?.qrPass;
   if (!qrPass) return null;
+  const complete = requestCompleted(request, 'visit');
   return {
-    qrCode: qrPass.qrCode,
-    qrData: qrPass.qrData,
+    qrCode: complete ? null : qrPass.qrCode,
+    qrData: complete ? null : qrPass.qrData,
     validUntil: qrPass.validUntil,
     entryTime: qrPass.entryTime,
     exitTime: qrPass.exitTime,
@@ -83,13 +88,13 @@ const getVisitQrPassResponse = (request) => {
     childReturnTime: qrPass.childReturnTime,
     childReturnLateByMinutes: qrPass.childReturnLateByMinutes || 0,
     gateStatus: getVisitGateStatus(request),
-    childExitPass: qrPass.childExitPass?.qrData ? {
+    childExitPass: !complete && qrPass.childExitPass?.qrData ? {
       qrCode: qrPass.childExitPass.qrCode,
       qrData: qrPass.childExitPass.qrData,
       validUntil: qrPass.childExitPass.validUntil,
       usedAt: qrPass.childExitPass.usedAt
     } : null,
-    childReturnPass: qrPass.childReturnPass?.qrData ? {
+    childReturnPass: !complete && qrPass.childReturnPass?.qrData ? {
       qrCode: qrPass.childReturnPass.qrCode,
       qrData: qrPass.childReturnPass.qrData,
       validUntil: qrPass.childReturnPass.validUntil,
@@ -120,9 +125,10 @@ const getLeaveExpectedDropAt = (request, expectedDropDate, expectedDropTime) => 
 
 const getLeaveQrPassResponse = (qrPass) => {
   if (!qrPass) return null;
+  const complete = Boolean(qrPass.childReturnTime);
   return {
-    qrCode: qrPass.qrCode,
-    qrData: qrPass.qrData,
+    qrCode: complete ? null : qrPass.qrCode,
+    qrData: complete ? null : qrPass.qrData,
     validUntil: qrPass.validUntil,
     isUsed: qrPass.isUsed,
     usedAt: qrPass.usedAt,
@@ -138,13 +144,13 @@ const getLeaveQrPassResponse = (qrPass) => {
     returnOverrideAt: qrPass.returnOverrideAt,
     exitTime: qrPass.exitTime,
     gateStatus: getLeaveGateStatus({ qrPass }),
-    childExitPass: qrPass.childExitPass?.qrData ? {
+    childExitPass: !complete && qrPass.childExitPass?.qrData ? {
       qrCode: qrPass.childExitPass.qrCode,
       qrData: qrPass.childExitPass.qrData,
       validUntil: qrPass.childExitPass.validUntil,
       usedAt: qrPass.childExitPass.usedAt
     } : null,
-    childReturnPass: qrPass.childReturnPass?.qrData ? {
+    childReturnPass: !complete && qrPass.childReturnPass?.qrData ? {
       qrCode: qrPass.childReturnPass.qrCode,
       qrData: qrPass.childReturnPass.qrData,
       validUntil: qrPass.childReturnPass.validUntil,
@@ -242,10 +248,9 @@ router.post('/leave', auth, permit(ROLES.PARENT), async (req, res) => {
     // Validate dates
     const startDateObj = new Date(startDate);
     const endDateObj = new Date(endDate);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const today = buildIndiaDateTime(new Date(), '00:00');
 
-    if (startDateObj < today) {
+    if (buildIndiaDateTime(startDateObj, '00:00') < today) {
       return res.status(400).json({
         success: false,
         message: 'Leave start date cannot be in the past'
@@ -260,10 +265,10 @@ router.post('/leave', auth, permit(ROLES.PARENT), async (req, res) => {
     }
 
     // Generate unique request ID
-    const requestId = await LeaveRequest.generateRequestId();
+    const requestId = newRequestId('leave');
 
     // Create leave request
-    const leaveRequest = await LeaveRequest.create({
+    const leaveRequest = await saveScheduledRequest(new LeaveRequest({
       requestId,
       student: student._id,
       requestedBy: parentId,
@@ -278,7 +283,7 @@ router.post('/leave', auth, permit(ROLES.PARENT), async (req, res) => {
       priority,
       parentNotes,
       isUrgent: priority === 'urgent'
-    });
+    }), 'leave');
 
     await notifyRequest(leaveRequest, 'leave', 'submitted', req.user.id);
 
@@ -319,6 +324,7 @@ router.post('/leave', auth, permit(ROLES.PARENT), async (req, res) => {
     });
 
   } catch (error) {
+    if (error instanceof RequestScheduleError) return res.status(error.status).json({ success: false, message: error.message });
     res.status(500).json({
       success: false,
       message: 'Server error',
@@ -332,7 +338,7 @@ router.post('/leave', auth, permit(ROLES.PARENT), async (req, res) => {
 // @access  Private
 router.get('/leave', auth, async (req, res) => {
   try {
-    const { status, startDate, endDate, academicYear, page = 1, limit = 10, requestId } = req.query;
+    const { status, startDate, endDate, academicYear, page = 1, limit = 10, requestId, studentId } = req.query;
     const userId = req.user.id;
     const userRole = req.user.role;
 
@@ -384,42 +390,22 @@ router.get('/leave', auth, async (req, res) => {
         query.student = { $in: [] }; // Empty result if not HOD of any department
       }
     } else if (userRole === ROLES.TEACHER) {
-      // Check if they're assigned to any departments/sub-departments/batches
-      const teacher = await User.findById(userId);
-      const teacherAssignments = teacher?.activeTeachingAssignments || [];
-      
-      if (teacherAssignments.length > 0) {
-        const assignedBatchIds = teacher.assignedBatches;
-        const assignedDepartmentIds = teacher.assignedDepartments;
-        const assignedSubDepartmentIds = teacher.assignedSubDepartments;
-        
-        // Find students in assigned batches, departments, or sub-departments
-        const students = await Student.find({
-          $or: [
-            { department: { $in: assignedDepartmentIds } },
-            { subDepartments: { $in: assignedSubDepartmentIds } },
-            { batches: { $in: assignedBatchIds } }
-          ]
-        }).select('_id');
-        
-        query.student = { $in: students.map(s => s._id) };
-      } else {
-        // Check if they're a coordinator of any sub-department (legacy)
-        const subDepartment = await SubDepartment.findOne({ coordinator: userId });
-        if (subDepartment) {
-          const students = await Student.find({ 
-            subDepartments: subDepartment._id
-          }).select('_id');
-          query.student = { $in: students.map(s => s._id) };
-        } else {
-          query.student = { $in: [] }; // Empty result if not assigned anywhere
-        }
+      query.student = { $in: await teacherStudentIds(userId) };
+    }
+
+    if (studentId !== undefined) {
+      if (typeof studentId !== 'string' || !/^[a-f0-9]{24}$/i.test(studentId)) {
+        return res.status(400).json({ success: false, message: 'Invalid student ID.' });
       }
+      query.$and = [...(query.$and || []), { student: studentId }];
     }
 
     // Apply additional filters
-    if (status) {
+    const completed = { 'qrPass.childReturnTime': { $ne: null } };
+    if (status === 'completed') query.$and = [...(query.$and || []), completed];
+    else if (status) {
       query.status = status;
+      if (status === 'approved') query.$nor = [completed];
     }
 
     if (startDate || endDate) {
@@ -468,7 +454,7 @@ router.get('/leave', auth, async (req, res) => {
           totalDays: req.totalDays,
           reason: req.reason,
           priority: req.priority,
-          status: req.status,
+          status: requestCompleted(req, 'leave') ? 'completed' : req.status,
           reviewedBy: req.reviewedBy,
           reviewDate: req.reviewDate,
           reviewComments: req.reviewComments,
@@ -514,7 +500,7 @@ router.get('/leave', auth, async (req, res) => {
         totalDays: req.totalDays,
         reason: req.reason,
         priority: req.priority,
-        status: req.status,
+        status: requestCompleted(req, 'leave') ? 'completed' : req.status,
         reviewedBy: req.reviewedBy,
         reviewDate: req.reviewDate,
         reviewComments: req.reviewComments,
@@ -572,10 +558,9 @@ router.put('/leave/:id/reschedule', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, R
     // Validate dates
     const newStartDate = new Date(startDate);
     const newEndDate = new Date(endDate);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const today = buildIndiaDateTime(new Date(), '00:00');
 
-    if (newStartDate < today) {
+    if (buildIndiaDateTime(newStartDate, '00:00') < today) {
       return res.status(400).json({
         success: false,
         message: 'Rescheduled start date cannot be in the past'
@@ -589,11 +574,18 @@ router.put('/leave/:id/reschedule', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, R
       });
     }
 
+    const previous = { status: leaveRequest.status, updatedAt: leaveRequest.updatedAt };
+    if (!['pending', 'approved'].includes(previous.status)) {
+      return res.status(409).json({ success: false, message: 'Only pending or approved requests can be rescheduled.' });
+    }
     // Update leave request
     leaveRequest.startDate = newStartDate;
     leaveRequest.endDate = newEndDate;
     leaveRequest.isFullDay = isFullDay !== undefined ? isFullDay : leaveRequest.isFullDay;
-    if (!isFullDay) {
+    if (isFullDay === true) {
+      leaveRequest.startTime = null;
+      leaveRequest.endTime = null;
+    } else {
       leaveRequest.startTime = startTime || leaveRequest.startTime;
       leaveRequest.endTime = endTime || leaveRequest.endTime;
     }
@@ -604,9 +596,10 @@ router.put('/leave/:id/reschedule', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, R
     // Recalculate total days
     const timeDiff = newEndDate.getTime() - newStartDate.getTime();
     const daysDiff = Math.ceil(timeDiff / (1000 * 60 * 60 * 24)) + 1;
-    leaveRequest.totalDays = isFullDay ? daysDiff : 0.5;
+    leaveRequest.totalDays = leaveRequest.isFullDay ? daysDiff : 0.5;
 
-    await leaveRequest.save();
+    if (previous.status === 'approved') leaveRequest.qrPass = await generateQRPass(leaveRequest, 'leave');
+    await saveScheduledRequest(leaveRequest, 'leave', previous);
     await notifyRequest(leaveRequest, 'leave', 'rescheduled', req.user.id);
 
     res.json({
@@ -615,6 +608,7 @@ router.put('/leave/:id/reschedule', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, R
       data: leaveRequest
     });
   } catch (error) {
+    if (error instanceof RequestScheduleError) return res.status(error.status).json({ success: false, message: error.message });
     console.error('Error rescheduling leave request:', error);
     res.status(500).json({
       success: false,
@@ -675,40 +669,6 @@ router.put('/leave/:id/review', auth, async (req, res) => {
         hod: reviewerId 
       });
       hasAuthority = !!department;
-    } else if (reviewerRole === ROLES.TEACHER) {
-      // Check if teacher has authority over this student through assignments
-      const teacher = await User.findById(reviewerId);
-      const teacherAssignments = teacher?.activeTeachingAssignments || [];
-      
-      if (teacherAssignments.length > 0) {
-        const studentDepartment = leaveRequest.student.department?._id || leaveRequest.student.department;
-        const studentSubDepartments = Array.isArray(leaveRequest.student.subDepartments)
-          ? leaveRequest.student.subDepartments.map(sd => sd._id || sd)
-          : [];
-        const studentBatches = Array.isArray(leaveRequest.student.batches)
-          ? leaveRequest.student.batches.map(b => b._id || b)
-          : [];
-        
-        // Check if teacher is assigned to any of student's academic entities
-        hasAuthority = teacher.isAssignedToDepartment(studentDepartment) ||
-                      studentSubDepartments?.some(sdId => teacher.isAssignedToSubDepartment(sdId)) ||
-                      studentBatches?.some(bId => teacher.isAssignedToBatch(bId));
-      }
-      
-      // Fallback: Check if they're coordinator of any of the student's sub-departments
-      if (!hasAuthority) {
-        const studentSubDeptIds = Array.isArray(leaveRequest.student.subDepartments)
-          ? leaveRequest.student.subDepartments.map(sd => sd._id || sd)
-          : [];
-        
-        if (studentSubDeptIds.length > 0) {
-          const subDepartment = await SubDepartment.findOne({
-            _id: { $in: studentSubDeptIds },
-            coordinator: reviewerId
-          });
-          hasAuthority = !!subDepartment;
-        }
-      }
     }
 
     if (!hasAuthority) {
@@ -718,47 +678,22 @@ router.put('/leave/:id/review', auth, async (req, res) => {
       });
     }
 
-    // Perform the action
-    let updatedRequest;
-    
-    if (action === 'approve') {
-      updatedRequest = await leaveRequest.approve(reviewerId, comments);
-      
-      // Generate QR pass for approved leave request
-      if (updatedRequest.status === 'approved' && !updatedRequest.qrPass?.qrCode) {
-        const { generateQRPass } = await import('../utils/qrCodeGenerator.js');
-        try {
-          const qrPassData = await generateQRPass(updatedRequest, 'leave');
-          updatedRequest.qrPass = qrPassData;
-          await updatedRequest.save();
-        } catch (error) {
-          console.error('Error generating QR pass for leave request:', error);
-          // Don't fail the approval if QR generation fails
-        }
+    const request = leaveRequest;
+    const previous = { status: request.status, updatedAt: request.updatedAt };
+    request.status = action === 'reject' ? 'rejected' : 'approved';
+    request.reviewedBy = reviewerId;
+    request.reviewComments = comments || (action === 'edit' ? 'Request edited and approved' : '');
+    request.reviewDate = new Date();
+    if (request.status === 'approved') {
+      if (action === 'edit') {
+        if (startDate) request.startDate = new Date(startDate);
+        if (endDate) request.endDate = new Date(endDate);
+        if (isFullDay !== undefined) request.isFullDay = isFullDay;
+        if (priority) request.priority = priority;
       }
-    } else if (action === 'reject') {
-      updatedRequest = await leaveRequest.reject(reviewerId, comments);
-    } else if (action === 'edit') {
-      // Edit and approve the request
-      if (startDate) leaveRequest.startDate = new Date(startDate);
-      if (endDate) leaveRequest.endDate = new Date(endDate);
-      if (isFullDay !== undefined) leaveRequest.isFullDay = isFullDay;
-      if (priority) leaveRequest.priority = priority;
-      
-      updatedRequest = await leaveRequest.approve(reviewerId, comments || 'Request edited and approved');
-      
-      // Generate QR pass for approved leave request
-      if (updatedRequest.status === 'approved' && !updatedRequest.qrPass?.qrCode) {
-        const { generateQRPass } = await import('../utils/qrCodeGenerator.js');
-        try {
-          const qrPassData = await generateQRPass(updatedRequest, 'leave');
-          updatedRequest.qrPass = qrPassData;
-          await updatedRequest.save();
-        } catch (error) {
-          console.error('Error generating QR pass for leave request:', error);
-        }
-      }
+      request.qrPass = await generateQRPass(request, 'leave');
     }
+    const updatedRequest = await saveScheduledRequest(request, 'leave', previous);
 
     await notifyRequest(updatedRequest, 'leave', updatedRequest.status, req.user.id);
 
@@ -783,6 +718,7 @@ router.put('/leave/:id/review', auth, async (req, res) => {
     });
 
   } catch (error) {
+    if (error instanceof RequestScheduleError) return res.status(error.status).json({ success: false, message: error.message });
     res.status(500).json({
       success: false,
       message: 'Server error',
@@ -906,10 +842,10 @@ router.post('/visit', auth, permit(ROLES.PARENT), async (req, res) => {
     }
 
     // Generate unique request ID
-    const requestId = await VisitRequest.generateRequestId();
+    const requestId = newRequestId('visit');
 
     // Create visit request
-    const visitRequest = await VisitRequest.create({
+    const visitRequest = await saveScheduledRequest(new VisitRequest({
       requestId,
       requestedBy: parentId,
       student: student?._id,
@@ -926,7 +862,7 @@ router.post('/visit', auth, permit(ROLES.PARENT), async (req, res) => {
       specialRequirements,
       priority,
       ...details
-    });
+    }), 'visit');
 
     await notifyRequest(visitRequest, 'visit', 'submitted', req.user.id);
 
@@ -961,6 +897,7 @@ router.post('/visit', auth, permit(ROLES.PARENT), async (req, res) => {
     });
 
   } catch (error) {
+    if (error instanceof RequestScheduleError) return res.status(error.status).json({ success: false, message: error.message });
     res.status(500).json({
       success: false,
       message: 'Server error',
@@ -974,7 +911,7 @@ router.post('/visit', auth, permit(ROLES.PARENT), async (req, res) => {
 // @access  Private
 router.get('/visit', auth, async (req, res) => {
   try {
-    const { status, date, academicYear, page = 1, limit = 10, requestId } = req.query;
+    const { status, date, academicYear, page = 1, limit = 10, requestId, studentId } = req.query;
     const userId = req.user.id;
     const userRole = req.user.role;
 
@@ -1019,48 +956,24 @@ router.get('/visit', auth, async (req, res) => {
         query.personToMeet = userId;
       }
     } else if (userRole === ROLES.TEACHER) {
-      // Can see their own meetings or students they're assigned to
-      const teacher = await User.findById(userId);
-      const teacherAssignments = teacher?.activeTeachingAssignments || [];
-      
-      if (teacherAssignments.length > 0) {
-        const assignedBatchIds = teacher.assignedBatches;
-        const assignedDepartmentIds = teacher.assignedDepartments;
-        const assignedSubDepartmentIds = teacher.assignedSubDepartments;
-        
-        // Find students in assigned batches, departments, or sub-departments
-        const students = await Student.find({
-          $or: [
-            { department: { $in: assignedDepartmentIds } },
-            { subDepartments: { $in: assignedSubDepartmentIds } },
-            { batches: { $in: assignedBatchIds } }
-          ]
-        }).select('_id');
-        
-        query.$or = [
-          { student: { $in: students.map(s => s._id) } },
-          { personToMeet: userId }
-        ];
-      } else {
-        // Fallback: Check if they're a coordinator of any sub-department (legacy)
-        const subDepartment = await SubDepartment.findOne({ coordinator: userId });
-        if (subDepartment) {
-          const students = await Student.find({ 
-            subDepartments: subDepartment._id
-          }).select('_id');
-          query.$or = [
-            { student: { $in: students.map(s => s._id) } },
-            { personToMeet: userId }
-          ];
-        } else {
-          query.personToMeet = userId;
-        }
+      query.student = { $in: await teacherStudentIds(userId) };
+    }
+
+    if (studentId !== undefined) {
+      if (typeof studentId !== 'string' || !/^[a-f0-9]{24}$/i.test(studentId)) {
+        return res.status(400).json({ success: false, message: 'Invalid student ID.' });
       }
+      query.$and = [...(query.$and || []), { student: studentId }];
     }
 
     // Apply additional filters
-    if (status) {
+    const completed = { 'qrPass.exitTime': { $ne: null }, $or: [
+      { 'qrPass.childOutTime': null }, { 'qrPass.childReturnTime': { $ne: null } }
+    ] };
+    if (status === 'completed') query.$and = [...(query.$and || []), completed];
+    else if (status) {
       query.status = status;
+      if (status === 'approved') query.$nor = [completed];
     }
 
     if (date) {
@@ -1130,7 +1043,7 @@ router.get('/visit', auth, async (req, res) => {
           numberOfVisitors: req.numberOfVisitors,
           visitors: req.visitors,
           priority: req.priority,
-          status: req.status,
+          status: requestCompleted(req, 'visit') ? 'completed' : req.status,
           reviewedBy: req.reviewedBy,
           reviewDate: req.reviewDate,
           reviewComments: req.reviewComments,
@@ -1196,7 +1109,7 @@ router.get('/visit', auth, async (req, res) => {
         numberOfVisitors: req.numberOfVisitors,
         visitors: req.visitors,
         priority: req.priority,
-        status: req.status,
+        status: requestCompleted(req, 'visit') ? 'completed' : req.status,
         reviewedBy: req.reviewedBy,
         reviewDate: req.reviewDate,
         reviewComments: req.reviewComments,
@@ -1287,45 +1200,6 @@ router.put('/visit/:id/review', auth, async (req, res) => {
         });
         hasAuthority = !!department;
       }
-    } else if (reviewerRole === ROLES.TEACHER) {
-      // Can approve if they're the person to meet or coordinator of student's sub-department
-      if (visitRequest.personToMeet?.toString() === reviewerId) {
-        hasAuthority = true;
-      } else if (visitRequest.student) {
-        // Check if teacher has authority over this student through assignments
-        const teacher = await User.findById(reviewerId);
-        const teacherAssignments = teacher?.activeTeachingAssignments || [];
-        
-        if (teacherAssignments.length > 0) {
-          const studentDepartment = visitRequest.student.department?._id || visitRequest.student.department;
-          const studentSubDepartments = Array.isArray(visitRequest.student.subDepartments)
-            ? visitRequest.student.subDepartments.map(sd => sd._id || sd)
-            : [];
-          const studentBatches = Array.isArray(visitRequest.student.batches)
-            ? visitRequest.student.batches.map(b => b._id || b)
-            : [];
-          
-          // Check if teacher is assigned to any of student's academic entities
-          hasAuthority = teacher.isAssignedToDepartment(studentDepartment) ||
-                        studentSubDepartments?.some(sdId => teacher.isAssignedToSubDepartment(sdId)) ||
-                        studentBatches?.some(bId => teacher.isAssignedToBatch(bId));
-        }
-        
-        // Fallback: Check if they're coordinator of any of the student's sub-departments
-        if (!hasAuthority) {
-          const studentSubDeptIds = Array.isArray(visitRequest.student.subDepartments)
-            ? visitRequest.student.subDepartments.map(sd => sd._id || sd)
-            : [];
-          
-          if (studentSubDeptIds?.length > 0) {
-            const subDepartment = await SubDepartment.findOne({
-              _id: { $in: studentSubDeptIds },
-              coordinator: reviewerId
-            });
-            hasAuthority = !!subDepartment;
-          }
-        }
-      }
     }
 
     if (!hasAuthority) {
@@ -1335,9 +1209,6 @@ router.put('/visit/:id/review', auth, async (req, res) => {
       });
     }
 
-    // Perform the action
-    let updatedRequest;
-    
     if (action !== 'reject') {
       const date = approvedDate || visitRequest.preferredDate;
       const start = approvedStartTime || visitRequest.preferredStartTime;
@@ -1348,63 +1219,21 @@ router.put('/visit/:id/review', auth, async (req, res) => {
         return res.status(400).json({ success: false, message: 'Select a valid future visit time in IST before approving' });
       }
     }
-    if (action === 'approve') {
-      const approvedDateTime = {
-        date: approvedDate ? new Date(approvedDate) : visitRequest.preferredDate,
-        startTime: approvedStartTime || visitRequest.preferredStartTime,
-        endTime: approvedEndTime || visitRequest.preferredEndTime
-      };
-      
-      updatedRequest = await visitRequest.approve(
-        reviewerId, 
-        approvedDateTime, 
-        approvedVenue, 
-        comments
-      );
-      
-      // Generate QR pass for approved visit request
-      if (updatedRequest.status === 'approved' && !updatedRequest.qrPass?.qrCode) {
-        const { generateQRPass } = await import('../utils/qrCodeGenerator.js');
-        try {
-          const qrPassData = await generateQRPass(updatedRequest, 'visit');
-          updatedRequest.qrPass = qrPassData;
-          await updatedRequest.save();
-        } catch (error) {
-          console.error('Error generating QR pass for visit request:', error);
-          // Don't fail the approval if QR generation fails
-        }
-      }
-    } else if (action === 'reject') {
-      updatedRequest = await visitRequest.reject(reviewerId, comments);
-    } else if (action === 'edit') {
-      // Edit and approve the request
-      if (priority) visitRequest.priority = priority;
-      
-      const approvedDateTime = {
-        date: approvedDate ? new Date(approvedDate) : visitRequest.preferredDate,
-        startTime: approvedStartTime || visitRequest.preferredStartTime,
-        endTime: approvedEndTime || visitRequest.preferredEndTime
-      };
-      
-      updatedRequest = await visitRequest.approve(
-        reviewerId, 
-        approvedDateTime, 
-        approvedVenue, 
-        comments || 'Request edited and approved'
-      );
-      
-      // Generate QR pass for approved visit request
-      if (updatedRequest.status === 'approved' && !updatedRequest.qrPass?.qrCode) {
-        const { generateQRPass } = await import('../utils/qrCodeGenerator.js');
-        try {
-          const qrPassData = await generateQRPass(updatedRequest, 'visit');
-          updatedRequest.qrPass = qrPassData;
-          await updatedRequest.save();
-        } catch (error) {
-          console.error('Error generating QR pass for visit request:', error);
-        }
-      }
+    const request = visitRequest;
+    const previous = { status: request.status, updatedAt: request.updatedAt };
+    request.status = action === 'reject' ? 'rejected' : 'approved';
+    request.reviewedBy = reviewerId;
+    request.reviewComments = comments || (action === 'edit' ? 'Request edited and approved' : '');
+    request.reviewDate = new Date();
+    if (request.status === 'approved') {
+      request.approvedDate = approvedDate ? new Date(approvedDate) : request.preferredDate;
+      request.approvedStartTime = approvedStartTime || request.preferredStartTime;
+      request.approvedEndTime = approvedEndTime || request.preferredEndTime;
+      if (approvedVenue) request.approvedVenue = approvedVenue;
+      if (action === 'edit' && priority) request.priority = priority;
+      request.qrPass = await generateQRPass(request, 'visit');
     }
+    const updatedRequest = await saveScheduledRequest(request, 'visit', previous);
 
     await notifyRequest(updatedRequest, 'visit', updatedRequest.status, req.user.id);
 
@@ -1432,6 +1261,7 @@ router.put('/visit/:id/review', auth, async (req, res) => {
     });
 
   } catch (error) {
+    if (error instanceof RequestScheduleError) return res.status(error.status).json({ success: false, message: error.message });
     res.status(500).json({
       success: false,
       message: 'Server error',
@@ -1489,46 +1319,9 @@ router.get('/dashboard', auth, async (req, res) => {
         visitQuery.personToMeet = userId;
       }
     } else if (userRole === ROLES.TEACHER) {
-      const teacher = await User.findById(userId);
-      const teacherAssignments = teacher?.activeTeachingAssignments || [];
-      
-      if (teacherAssignments.length > 0) {
-        const assignedBatchIds = teacher.assignedBatches;
-        const assignedDepartmentIds = teacher.assignedDepartments;
-        const assignedSubDepartmentIds = teacher.assignedSubDepartments;
-        
-        // Find students in assigned batches, departments, or sub-departments
-        const students = await Student.find({
-          $or: [
-            { department: { $in: assignedDepartmentIds } },
-            { subDepartments: { $in: assignedSubDepartmentIds } },
-            { batches: { $in: assignedBatchIds } }
-          ]
-        }).select('_id');
-        
-        const studentIds = students.map(s => s._id);
-        leaveQuery.student = { $in: studentIds };
-        visitQuery.$or = [
-          { student: { $in: studentIds } },
-          { personToMeet: userId }
-        ];
-      } else {
-        // Fallback: Check if they're a coordinator of any sub-department (legacy)
-        const subDepartment = await SubDepartment.findOne({ coordinator: userId });
-        if (subDepartment) {
-          const students = await Student.find({ 
-            subDepartments: subDepartment._id
-          }).select('_id');
-          const studentIds = students.map(s => s._id);
-          leaveQuery.student = { $in: studentIds };
-          visitQuery.$or = [
-            { student: { $in: studentIds } },
-            { personToMeet: userId }
-          ];
-        } else {
-          visitQuery.personToMeet = userId;
-        }
-      }
+      const student = { $in: await teacherStudentIds(userId) };
+      leaveQuery.student = student;
+      visitQuery.student = student;
     }
 
     // Get counts for different statuses
@@ -1598,7 +1391,7 @@ router.get('/dashboard', auth, async (req, res) => {
             student: req.student?.fullName,
             requestedBy: req.requestedBy?.fullName,
             type: req.leaveType,
-            status: req.status,
+            status: requestCompleted(req, req.preferredDate ? 'visit' : 'leave') ? 'completed' : req.status,
             createdAt: req.createdAt
           })),
           visitRequests: recentVisitRequests.map(req => ({
@@ -1607,7 +1400,7 @@ router.get('/dashboard', auth, async (req, res) => {
             student: req.student?.fullName,
             requestedBy: req.requestedBy?.fullName,
             type: req.visitType,
-            status: req.status,
+            status: requestCompleted(req, req.preferredDate ? 'visit' : 'leave') ? 'completed' : req.status,
             createdAt: req.createdAt
           }))
         }
@@ -1644,7 +1437,9 @@ router.put('/leave/:id/cancel', auth, permit(ROLES.PARENT), async (req, res) => 
       });
     }
 
-    await leaveRequest.cancel();
+    const previous = { status: leaveRequest.status, updatedAt: leaveRequest.updatedAt };
+    leaveRequest.status = 'cancelled';
+    await saveScheduledRequest(leaveRequest, 'leave', previous);
     await notifyRequest(leaveRequest, 'leave', 'cancelled', req.user.id);
 
     res.json({
@@ -1653,6 +1448,7 @@ router.put('/leave/:id/cancel', auth, permit(ROLES.PARENT), async (req, res) => 
     });
 
   } catch (error) {
+    if (error instanceof RequestScheduleError) return res.status(error.status).json({ success: false, message: error.message });
     res.status(500).json({
       success: false,
       message: 'Server error',
@@ -1698,6 +1494,10 @@ router.put('/visit/:id/reschedule', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, R
       });
     }
 
+    const previous = { status: visitRequest.status, updatedAt: visitRequest.updatedAt };
+    if (!['pending', 'approved'].includes(previous.status)) {
+      return res.status(409).json({ success: false, message: 'Only pending or approved requests can be rescheduled.' });
+    }
     // Update visit request
     visitRequest.preferredDate = newDate;
     if (preferredStartTime) visitRequest.preferredStartTime = preferredStartTime;
@@ -1705,9 +1505,13 @@ router.put('/visit/:id/reschedule', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, R
     visitRequest.reviewComments = comments || visitRequest.reviewComments;
     visitRequest.reviewedBy = reviewerId;
     visitRequest.reviewDate = new Date();
-    visitRequest.status = 'pending'; // Reset to pending after reschedule
 
-    await visitRequest.save();
+    visitRequest.status = 'pending';
+    visitRequest.qrPass = undefined;
+    visitRequest.approvedDate = undefined;
+    visitRequest.approvedStartTime = undefined;
+    visitRequest.approvedEndTime = undefined;
+    await saveScheduledRequest(visitRequest, 'visit', previous);
     await notifyRequest(visitRequest, 'visit', 'rescheduled', req.user.id);
 
     res.json({
@@ -1716,6 +1520,7 @@ router.put('/visit/:id/reschedule', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, R
       data: visitRequest
     });
   } catch (error) {
+    if (error instanceof RequestScheduleError) return res.status(error.status).json({ success: false, message: error.message });
     console.error('Error rescheduling visit request:', error);
     res.status(500).json({
       success: false,
@@ -1746,8 +1551,9 @@ router.put('/visit/:id/cancel', auth, permit(ROLES.PARENT), async (req, res) => 
       });
     }
 
+    const previous = { status: visitRequest.status, updatedAt: visitRequest.updatedAt };
     visitRequest.status = 'cancelled';
-    await visitRequest.save();
+    await saveScheduledRequest(visitRequest, 'visit', previous);
     await notifyRequest(visitRequest, 'visit', 'cancelled', req.user.id);
 
     res.json({
@@ -1756,6 +1562,7 @@ router.put('/visit/:id/cancel', auth, permit(ROLES.PARENT), async (req, res) => 
     });
 
   } catch (error) {
+    if (error instanceof RequestScheduleError) return res.status(error.status).json({ success: false, message: error.message });
     res.status(500).json({
       success: false,
       message: 'Server error',
@@ -2150,6 +1957,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
       phase === 'child_return' ? request.qrPass?.childReturnPass : request.qrPass;
     const leaveReturn = type === 'leave' && phase === 'child_return';
     const now = new Date();
+    if (requestCompleted(request, type)) return res.status(409).json({ success: false, message: 'This request is already completed.', valid: false });
     if (!['approved', 'completed'].includes(request.status) || (type === 'leave' && request.status !== 'approved')) {
       return res.status(400).json({ success: false, message: 'This request is not approved for gate access.', valid: false });
     }
@@ -2271,7 +2079,8 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
       } else {
         return res.status(400).json({ success: false, message: 'Choose entry or exit', valid: true });
       }
-      if (!checkingOutVisitor) await request.save();
+      if (['gate_entered', 'gate_exited_together'].includes(gateAction)) await saveStudentGateMovement(request);
+      else if (!checkingOutVisitor) await request.save();
     } else if (type === 'leave') {
 
       if (phase === 'child_exit') {
@@ -2348,7 +2157,8 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
         gateAction = 'gate_entered';
       }
 
-      if (!leaveReturn) await request.save();
+      if (['gate_entered', 'gate_exited_together'].includes(gateAction)) await saveStudentGateMovement(request);
+      else if (!leaveReturn) await request.save();
     }
     if (gateAction) await notifyGate(request, type, gateAction, now);
 
@@ -2426,6 +2236,7 @@ router.post('/verify-qr', auth, permit(...GATE_ROLES), async (req, res) => {
     res.json(response);
 
   } catch (error) {
+    if (error instanceof RequestScheduleError) return res.status(error.status).json({ success: false, message: error.message });
     if (error.name === 'DocumentNotFoundError') {
       return res.status(409).json({ success: false, message: 'The gate record changed. Scan again to check the current status.' });
     }
