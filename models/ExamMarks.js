@@ -140,6 +140,8 @@ const ExamMarksSchema = new mongoose.Schema({
     default: 'draft'
   },
 
+  publishedAt: { type: Date },
+
   // Additional Information
   remarks: {
     type: String,

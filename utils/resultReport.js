@@ -44,8 +44,14 @@ export function buildResultReport(exam, entry) {
     ? 'Fail' : included.some(row => row.status === 'Recorded') ? 'Recorded' : 'Pass';
   const grade = percentage === null ? '' : [[90, 'A+'], [80, 'A'], [70, 'B+'], [60, 'B'], [50, 'C+'], [40, 'C'], [30, 'D'], [0, 'F']].find(([minimum]) => percentage >= minimum)?.[1];
   return { rows, total, maximum, percentage, status, complete, grade,
-    published: entry.isPublished === true || entry.status === 'published' || exam.resultsPublished === true };
+    published: isResultPublished(exam, entry) };
 }
+
+export const isResultPublished = (exam, entry) =>
+  entry.isPublished === true || entry.result?.isPublished === true || entry.status === 'published' || exam.resultsPublished === true;
+
+export const resultPublicationDate = (exam, entry) =>
+  entry.publishedAt || entry.result?.publishedAt || exam.resultsPublishedAt || exam.workflow?.resultsPublishedAt || null;
 
 export function buildReportExamQuery({ academicYear, term, examType, examId } = {}) {
   const clauses = [];

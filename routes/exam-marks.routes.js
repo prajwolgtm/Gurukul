@@ -14,6 +14,7 @@ const canManageAllExamMarks = role => [ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRI
 // @desc    Get all marks for an exam
 // @access  Private
 router.get('/exam/:examId', auth, async (req, res) => {
+  if (req.user.role === ROLES.PARENT) return res.status(403).json({ success: false, message: 'Published results are available in the parent dashboard.' });
   try {
     const { examId } = req.params;
     const { page = 1, limit = 50, search = '' } = req.query;
@@ -35,7 +36,7 @@ router.get('/exam/:examId', auth, async (req, res) => {
           .filter(item => item.teacherAccess?.some(link => link.teacher.toString() === req.user.id.toString()))
           .map(item => item.subject.toString());
 
-    if (![ROLES.PARENT].includes(req.user.role) && allowedSubjectIds.length === 0) {
+    if (allowedSubjectIds.length === 0) {
       return res.status(403).json({ success: false, message: 'You do not have access to any subject in this exam.' });
     }
 
@@ -73,7 +74,7 @@ router.get('/exam/:examId', auth, async (req, res) => {
 
     res.json({
       success: true,
-      examMarks: req.user.role === ROLES.PARENT ? result.docs : result.docs.map(document => {
+      examMarks: result.docs.map(document => {
         const marks = document.toObject();
         marks.subjectMarks = marks.subjectMarks.filter(item => allowedSubjectIds.includes((item.subject?._id || item.subject).toString()));
         return marks;
@@ -89,9 +90,7 @@ router.get('/exam/:examId', auth, async (req, res) => {
         _id: exam._id,
         name: exam.name,
         examDate: exam.examDate,
-        subjects: req.user.role === ROLES.PARENT
-          ? exam.subjects
-          : exam.subjects.filter(item => allowedSubjectIds.includes(item.subject.toString()))
+        subjects: exam.subjects.filter(item => allowedSubjectIds.includes(item.subject.toString()))
       }
     });
 
@@ -109,6 +108,7 @@ router.get('/exam/:examId', auth, async (req, res) => {
 // @desc    Get all marks for a student
 // @access  Private
 router.get('/student/:studentId', auth, async (req, res) => {
+  if (req.user.role === ROLES.PARENT) return res.status(403).json({ success: false, message: 'Published results are available in the parent dashboard.' });
   try {
     const { studentId } = req.params;
     const { academicYear = '2024-25' } = req.query;
@@ -160,6 +160,7 @@ router.get('/student/:studentId', auth, async (req, res) => {
 // @desc    Get marks for a specific exam and student
 // @access  Private
 router.get('/:examId/:studentId', auth, async (req, res) => {
+  if (req.user.role === ROLES.PARENT) return res.status(403).json({ success: false, message: 'Published results are available in the parent dashboard.' });
   try {
     const { examId, studentId } = req.params;
 
@@ -721,9 +722,8 @@ router.put('/:id/publish', auth, async (req, res) => {
       });
     }
 
+    if (examMarks.status !== 'published' || !examMarks.publishedAt) examMarks.publishedAt = new Date();
     examMarks.status = 'published';
-    examMarks.isPublished = true;
-    examMarks.publishedAt = new Date();
 
     await examMarks.save();
 
@@ -795,6 +795,7 @@ router.delete('/:id', auth, async (req, res) => {
 // @desc    Get exam statistics
 // @access  Private
 router.get('/stats/:examId', auth, async (req, res) => {
+  if (req.user.role === ROLES.PARENT) return res.status(403).json({ success: false, message: 'Published results are available in the parent dashboard.' });
   try {
     const { examId } = req.params;
 

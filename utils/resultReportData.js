@@ -1,6 +1,6 @@
 import ExamMarks from '../models/ExamMarks.js';
 import ExamResult from '../models/ExamResult.js';
-import { buildResultReport, referenceId } from './resultReport.js';
+import { buildResultReport, isResultPublished, referenceId } from './resultReport.js';
 
 export async function loadReportEntries(query, publishedOnly = false) {
   const populate = [
@@ -14,9 +14,9 @@ export async function loadReportEntries(query, publishedOnly = false) {
   ]);
   const entries = new Map();
   // Published results take precedence; otherwise use the current marking record.
-  for (const entry of [...results.filter(r => !r.isPublished), ...marks, ...results.filter(r => r.isPublished)]) {
+  for (const entry of [...results.filter(r => !isResultPublished({}, r)), ...marks, ...results.filter(r => isResultPublished({}, r))]) {
     if (!entry.student || !entry.exam) continue;
-    if (publishedOnly && !entry.isPublished && entry.status !== 'published' && !entry.exam.resultsPublished) continue;
+    if (publishedOnly && !isResultPublished(entry.exam, entry)) continue;
     entries.set(`${referenceId(entry.exam)}:${referenceId(entry.student)}`, entry);
   }
   return [...entries.values()].sort((a, b) => String(a.student.admissionNo || '').localeCompare(String(b.student.admissionNo || ''), 'en', { numeric: true }));

@@ -1,7 +1,7 @@
 import PDFDocument from 'pdfkit';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { buildResultReport, referenceId } from './resultReport.js';
+import { buildResultReport, referenceId, resultPublicationDate } from './resultReport.js';
 
 const logo = fileURLToPath(new URL('../assets/gurukul-official-logo.png', import.meta.url));
 const ink = '#202c32';
@@ -19,24 +19,19 @@ function text(doc, value, x, y, width, size = 10, bold = false, align = 'left', 
 function header(doc, title, exam, continuation = false) {
   const w = doc.page.width - 80;
   doc.rect(24, 24, doc.page.width - 48, doc.page.height - 48).lineWidth(0.6).stroke('#c9d4d0');
-  if (doc.page.width > doc.page.height) {
-    if (fs.existsSync(logo)) doc.image(logo, 40, 36, { fit: [36, 36] });
-    text(doc, 'VEDA AGAMA SAMSKRUTHA MAHA PATASHALA', 88, 38, w - 48, 11, true);
-    text(doc, 'VED VIGNAN MAHA VIDYA PEETH | VEDA DEPARTMENT', 88, 55, w - 48, 8, false, 'left', muted);
-    text(doc, title, 40, 82, w, 15, true, 'left', accent);
-    text(doc, `${exam.name || exam.examName || 'Examination'} | ${exam.academicYear || '-'} | ${date(exam.examDate)}`, 40, 105, w, 10);
-    return doc.y + 12;
-  }
-  if (fs.existsSync(logo)) doc.image(logo, 40, 38, { fit: [52, 52] });
-  text(doc, 'VEDA AGAMA SAMSKRUTHA MAHA PATASHALA', 104, 40, w - 64, 13, true);
-  text(doc, 'VED VIGNAN MAHA VIDYA PEETH  |  VEDA DEPARTMENT', 104, 61, w - 64, 8.5, true, 'left', muted);
-  text(doc, 'Sri Sri Gurukul, Udayapura, Bengaluru - 560082', 104, 78, w - 64, 8.5, false, 'left', muted);
-  doc.moveTo(40, 106).lineTo(doc.page.width - 40, 106).lineWidth(1.3).stroke(accent);
-  text(doc, title, 40, 120, w, 19, true, 'left', accent);
-  text(doc, `${exam.name || exam.examName || 'Examination'}${continuation ? ' - continued' : ''}`, 40, 149, w, 12, true);
-  const titleBottom = doc.y;
-  text(doc, `Academic year: ${exam.academicYear || exam.academicInfo?.academicYear || 'Not recorded'}   |   Exam date: ${date(exam.examDate)}`, 40, titleBottom + 9, w, 9, false, 'left', muted);
-  return doc.y + 20;
+  const landscape = doc.page.width > doc.page.height;
+  const logoSize = landscape ? 24 : 42;
+  if (fs.existsSync(logo)) doc.image(logo, (doc.page.width - logoSize) / 2, 33, { fit: [logoSize, logoSize] });
+  const headingY = (landscape ? 37 : 41) + logoSize;
+  text(doc, 'VEDA AGAMA SAMSKRUTHA MAHA PATASHALA', 40, headingY, w, landscape ? 12 : 14, true, 'center');
+  text(doc, 'VED VIGNAN MAHA VIDYA PEETH | VEDA DEPARTMENT', 40, doc.y + (landscape ? 2 : 4), w, 8.5, true, 'center', muted);
+  text(doc, 'Sri Sri Gurukul, Udayapura, Bengaluru - 560082', 40, doc.y + 3, w, 8.5, false, 'center', muted);
+  const ruleY = doc.y + (landscape ? 6 : 9);
+  doc.moveTo(40, ruleY).lineTo(doc.page.width - 40, ruleY).lineWidth(1).stroke(accent);
+  text(doc, title, 40, ruleY + (landscape ? 6 : 10), w, landscape ? 13 : 17, true, 'center', accent);
+  text(doc, `${exam.name || exam.examName || 'Examination'}${continuation ? ' - continued' : ''}`, 40, doc.y + 3, w, 11, true, 'center');
+  text(doc, `Academic year: ${exam.academicYear || exam.academicInfo?.academicYear || 'Not recorded'}   |   Exam date: ${date(exam.examDate)}`, 40, doc.y + 4, w, 9, false, 'center', muted);
+  return doc.y + (landscape ? 7 : 16);
 }
 
 function footer(doc) {
@@ -62,14 +57,19 @@ async function writePdf(outputPath, landscape, render) {
 
 function table(doc, columns, rows, startY, nextPage, bottom = doc.page.height - 86) {
   let y = startY;
+  const compact = doc.page.width > doc.page.height;
+  const padding = compact ? 6 : 8;
+  const minHeight = compact ? 26 : 30;
+  const rowHeight = values => Math.max(minHeight, ...values.map((value, i) =>
+    doc.heightOfString(String(value ?? '-'), { width: columns[i].width - 14, lineGap: 2 }) + padding * 2));
   const row = (values, isHeader = false) => {
     doc.font(isHeader ? 'Helvetica-Bold' : 'Helvetica').fontSize(9);
-    const height = Math.max(30, ...values.map((value, i) => doc.heightOfString(String(value ?? '-'), { width: columns[i].width - 14, lineGap: 2 }) + 16));
+    const height = rowHeight(values);
     let x = 40;
     values.forEach((value, i) => {
       const failed = !isHeader && value === 'Fail';
       doc.rect(x, y, columns[i].width, height).fillAndStroke(isHeader ? '#e9f1ee' : failed ? '#fee2e2' : '#ffffff', '#cbd5d1');
-      text(doc, value, x + 7, y + 8, columns[i].width - 14, 9, isHeader || failed, columns[i].align || 'left', failed ? '#991b1b' : ink);
+      text(doc, value, x + 7, y + padding, columns[i].width - 14, 9, isHeader || failed, columns[i].align || 'left', failed ? '#991b1b' : ink);
       x += columns[i].width;
     });
     y += height;
@@ -77,7 +77,7 @@ function table(doc, columns, rows, startY, nextPage, bottom = doc.page.height - 
   row(columns.map(col => col.title), true);
   for (const values of rows) {
     doc.font('Helvetica').fontSize(9);
-    const height = Math.max(30, ...values.map((value, i) => doc.heightOfString(String(value ?? '-'), { width: columns[i].width - 14, lineGap: 2 }) + 16));
+    const height = rowHeight(values);
     if (y + height > bottom) { doc.addPage(); y = nextPage(); row(columns.map(col => col.title), true); }
     row(values);
   }
@@ -109,6 +109,7 @@ function studentCard(doc, student, exam, entry) {
     y = bottom + 14;
   }
   text(doc, report.published ? 'PUBLISHED RESULT' : 'PROVISIONAL RESULT - NOT PUBLISHED', 40, y, w, 8, true, 'left', muted);
+  if (report.published) text(doc, `Generated on: ${date(resultPublicationDate(exam, entry))}`, 40, doc.y + 3, w, 8, false, 'left', muted);
   y = doc.y + 14;
   const columns = [{ title: 'No.', width: 30 }, { title: 'Subject', width: w - 283 }, { title: 'Oral', width: 45, align: 'center' }, { title: 'Written', width: 49, align: 'center' }, { title: 'Total / Max.', width: 76, align: 'center' }, { title: 'Result', width: 83, align: 'center' }];
   y = table(doc, columns, report.rows.map((r, i) => [i + 1, `${r.name}${r.included ? '' : ' *'}`, format(r.oral), format(r.written), `${r.status === 'Absent' ? 'AB' : format(r.obtained)} / ${format(r.maximum)}`, r.status]), y, continuation);
@@ -132,9 +133,23 @@ function studentCard(doc, student, exam, entry) {
   }
   if (y + 90 > doc.page.height - 86) { doc.addPage(); y = continuation(); }
   y = Math.max(y + 60, doc.page.height - 145);
+  signatures(doc, y);
+}
+
+function signatures(doc, y) {
   [40, doc.page.width - 220].forEach(x => doc.moveTo(x, y).lineTo(x + 180, y).lineWidth(0.7).stroke(muted));
   text(doc, 'Academic In-charge', 40, y + 9, 180, 10, true, 'center');
   text(doc, 'Principal', doc.page.width - 220, y + 9, 180, 10, true, 'center');
+}
+
+function signedRegister(doc, columns, rows, heading) {
+  const firstPage = doc.bufferedPageRange().count - 1;
+  table(doc, columns, rows, heading(), heading, doc.page.height - 114);
+  const lastPage = doc.bufferedPageRange().count - 1;
+  for (let page = firstPage; page <= lastPage; page++) {
+    doc.switchToPage(page);
+    signatures(doc, doc.page.height - 96);
+  }
 }
 
 export const generateStudentMarksheet = (student, examData, entries, outputPath) => writePdf(outputPath, false, doc => {
@@ -148,10 +163,10 @@ export const generateExamResultCards = (exam, entries, outputPath) => writePdf(o
 export const generateSubjectMarksheet = (exam, subject, entries, outputPath) => writePdf(outputPath, false, doc => {
   const heading = () => { const y = header(doc, 'SUBJECT MARKS REGISTER', exam); text(doc, subject.name, 40, y, doc.page.width - 80, 12, true); return doc.y + 15; };
   const w = doc.page.width - 80;
-  table(doc, [{ title: 'No.', width: 30 }, { title: 'Student', width: w - 263 }, { title: 'Admission no.', width: 83 }, { title: 'Marks / Max.', width: 75 }, { title: 'Result', width: 75 }], entries.map((entry, i) => {
+  signedRegister(doc, [{ title: 'No.', width: 30 }, { title: 'Student', width: w - 263 }, { title: 'Admission no.', width: 83 }, { title: 'Marks / Max.', width: 75 }, { title: 'Result', width: 75 }], entries.map((entry, i) => {
     const row = buildResultReport(exam, entry).rows.find(row => row.id === referenceId(subject));
     return [i + 1, name(entry.student || {}), entry.student?.admissionNo || '-', `${row?.status === 'Absent' ? 'AB' : format(row?.obtained)} / ${format(row?.maximum)}`, row?.status || 'Pending'];
-  }), heading(), heading);
+  }), heading);
 });
 
 export const generateCompleteExamReport = (exam, entries, outputPath) => writePdf(outputPath, true, doc => {
@@ -169,9 +184,9 @@ export const generateCompleteExamReport = (exam, entries, outputPath) => writePd
       return doc.y + 14;
     };
     const columns = [{ title: 'Student', width: 135 }, { title: 'Admission', width: 77 }, ...band.map(s => ({ title: `${s.name}${s.included ? '' : ' *'}`, width: (w - 377) / Math.max(band.length, 1), align: 'center' })), { title: 'Total', width: 65 }, { title: '%', width: 45 }, { title: 'Result', width: 55 }];
-    table(doc, columns, reports.map(({ entry, report }) => [name(entry.student || {}), entry.student?.admissionNo || '-', ...band.map(s => {
+    signedRegister(doc, columns, reports.map(({ entry, report }) => [name(entry.student || {}), entry.student?.admissionNo || '-', ...band.map(s => {
       const row = report.rows.find(r => r.id === s.id);
       return row?.status === 'Absent' ? 'AB' : row?.obtained === null || !row ? '-' : `${format(row.obtained)}/${format(row.maximum)}`;
-    }), report.complete ? `${format(report.total)}/${format(report.maximum)}` : '-', report.percentage?.toFixed(2) ?? '-', report.status]), heading(), heading);
+    }), report.complete ? `${format(report.total)}/${format(report.maximum)}` : '-', report.percentage?.toFixed(2) ?? '-', report.status]), heading);
   }
 });

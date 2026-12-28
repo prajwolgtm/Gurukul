@@ -10,11 +10,9 @@ import ExamMarks from '../models/ExamMarks.js';
 import Student from '../models/Student.js';
 import Subject from '../models/Subject.js';
 import { generateSubjectMarksheet, generateStudentMarksheet, generateCompleteExamReport, generateExamResultCards } from '../utils/resultPdf.js';
-import { buildReportExamQuery } from '../utils/resultReport.js';
+import { buildReportExamQuery, buildResultReport } from '../utils/resultReport.js';
 import { loadReportEntries, examReportResponse } from '../utils/resultReportData.js';
-import path from 'path';
-import fs from 'fs';
-import os from 'node:os';
+import { sendReportPdf } from '../utils/sendReportPdf.js';
 
 const router = express.Router();
 const hasTeacherExamAccess = (exam, userId) => {
@@ -42,8 +40,33 @@ router.get('/exam/:examId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.P
   }
 });
 
+// Publish the completed report cards for this exam without publishing pending marks.
+router.put('/exam/:examId/publish', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL), async (req, res) => {
+  try {
+    const exam = await Exam.findOne(buildReportExamQuery({ examId: req.params.examId })).populate('subjects.subject', 'name code');
+    if (!exam) return res.status(404).json({ success: false, message: 'Exam not found' });
+
+    const marks = await ExamMarks.find({ exam: exam._id, status: { $ne: 'published' }, isPublished: { $ne: true } }).lean();
+    const ready = marks.filter(entry => {
+      const report = buildResultReport(exam, entry);
+      return !report.published && (report.status === 'Absent' || (report.complete && report.rows.every(row => row.status !== 'Pending')));
+    });
+    const publishedAt = new Date();
+    const published = ready.length ? await ExamMarks.bulkWrite(ready.map(entry => ({
+      updateOne: {
+        filter: { _id: entry._id, updatedAt: entry.updatedAt ?? null, status: { $ne: 'published' } },
+        update: { $set: { status: 'published', publishedAt } }
+      }
+    }))) : null;
+    res.json({ success: true, publishedCount: published?.modifiedCount || 0 });
+  } catch (error) {
+    console.error('Error publishing exam results:', error);
+    res.status(500).json({ success: false, message: 'Failed to publish results' });
+  }
+});
+
 // 👤 GET /api/exam-reports/student/:studentId - Student performance report
-router.get('/student/:studentId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.HOD, ROLES.TEACHER, ROLES.STUDENT, ROLES.PARENT, ROLES.OFFICE_STAFF), async (req, res) => {
+router.get('/student/:studentId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.HOD, ROLES.TEACHER, ROLES.STUDENT, ROLES.OFFICE_STAFF), async (req, res) => {
   try {
     const { academicYear, subject, examType, includeUnpublished = 'false' } = req.query;
 
@@ -52,13 +75,6 @@ router.get('/student/:studentId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, R
       return res.status(403).json({
         success: false,
         message: 'Students can only view their own reports'
-      });
-    }
-
-    if (req.user.role === ROLES.PARENT && req.user.linkedStudent?.toString() !== req.params.studentId) {
-      return res.status(403).json({
-        success: false,
-        message: 'Parents can only view their child\'s reports'
       });
     }
 
@@ -79,7 +95,7 @@ router.get('/student/:studentId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, R
     let resultsQuery = { student: req.params.studentId, isDeleted: false };
     
     // Filter by published results for students and parents
-    if (req.user.role === ROLES.STUDENT || req.user.role === ROLES.PARENT) {
+    if (req.user.role === ROLES.STUDENT) {
       resultsQuery['result.isPublished'] = true;
     } else if (includeUnpublished !== 'true') {
       resultsQuery['result.isPublished'] = true;
@@ -747,21 +763,6 @@ router.get('/dashboard', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRIN
 const pdfStaff = [ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.HOD, ROLES.TEACHER, ROLES.OFFICE_STAFF];
 const canReadExam = (exam, user) => ![ROLES.TEACHER, ROLES.HOD].includes(user.role) || hasTeacherExamAccess(exam, user.id);
 
-async function sendReportPdf(res, filename, generate) {
-  const folder = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gurukul-result-'));
-  const outputPath = path.join(folder, filename);
-  try {
-    await generate(outputPath);
-    res.download(outputPath, filename, error => {
-      fs.promises.rm(folder, { recursive: true, force: true }).catch(console.error);
-      if (error && !res.headersSent) res.status(500).json({ success: false, message: 'Unable to download report' });
-    });
-  } catch (error) {
-    await fs.promises.rm(folder, { recursive: true, force: true });
-    throw error;
-  }
-}
-
 router.get('/pdf/subject/:examId/:subjectId', auth, permit(...pdfStaff), async (req, res) => {
   try {
     const exam = await Exam.findOne(buildReportExamQuery({ examId: req.params.examId })).populate('subjects.subject', 'name code');
@@ -777,10 +778,10 @@ router.get('/pdf/subject/:examId/:subjectId', auth, permit(...pdfStaff), async (
   }
 });
 
-router.get('/pdf/student/:studentId', auth, permit(...pdfStaff, ROLES.STUDENT, ROLES.PARENT), async (req, res) => {
+router.get('/pdf/student/:studentId', auth, permit(...pdfStaff, ROLES.STUDENT), async (req, res) => {
   try {
     const { studentId } = req.params;
-    const family = [ROLES.STUDENT, ROLES.PARENT].includes(req.user.role);
+    const family = req.user.role === ROLES.STUDENT;
     if (family && req.user.linkedStudent?.toString() !== studentId) return res.status(403).json({ success: false, message: 'You can only view your linked student report.' });
     if (!mongoose.isValidObjectId(studentId)) return res.status(400).json({ success: false, message: 'Invalid student ID' });
     const student = await Student.findById(studentId).populate('department', 'name code').populate('subDepartments', 'name code');

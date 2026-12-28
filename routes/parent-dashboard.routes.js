@@ -4,13 +4,25 @@ import { auth } from '../middleware/auth.js';
 import { permit } from '../middleware/rbac.js';
 import { ROLES } from '../utils/roles.js';
 import Student from '../models/Student.js';
-import ExamMarks from '../models/ExamMarks.js';
-import ExamResult from '../models/ExamResult.js';
 import Exam from '../models/Exam.js';
-import { buildReportExamQuery, buildResultReport } from '../utils/resultReport.js';
+import { buildReportExamQuery, resultPublicationDate } from '../utils/resultReport.js';
 import { loadReportEntries } from '../utils/resultReportData.js';
 
+import { generateStudentMarksheet } from '../utils/resultPdf.js';
+import { sendReportPdf } from '../utils/sendReportPdf.js';
+
 const router = express.Router();
+
+function parentResultStudentScope(user) {
+  const email = user.email?.trim().toLowerCase();
+  return {
+    isDeleted: { $ne: true },
+    $or: [
+      { linkedStudent: user.id },
+      ...(email ? [{ linkedStudent: null, guardianEmail: email, email: { $ne: email } }] : [])
+    ]
+  };
+}
 
 // ==================== PARENT DASHBOARD ROUTES ====================
 
@@ -132,82 +144,53 @@ router.get('/student-info', auth, permit(ROLES.PARENT), async (req, res) => {
   }
 });
 
-// @route   GET /api/parent-dashboard/exam-marks
-// @desc    Get student exam marks
-// @access  Private (Parent only)
+// List the available cards with enough metadata to identify each published PDF.
 router.get('/exam-marks', auth, permit(ROLES.PARENT), async (req, res) => {
   try {
-    const parentId = req.user.id;
-    const { academicYear, term, examType } = req.query;
-
-    // STRICT: Find student ONLY by linkedStudent or guardianEmail (NOT student's own email)
-    const parentEmail = req.user.email.toLowerCase().trim();
-    let student = await Student.findOne({ linkedStudent: parentId });
-    
-    if (!student) {
-      student = await Student.findOne({ guardianEmail: parentEmail });
-      if (student) {
-        // SECURITY: Verify this is NOT a student's own email
-        if (student.email && student.email.toLowerCase().trim() === parentEmail) {
-          student = null; // Reject if it's student's own email
-        } else {
-          // Link the student to parent
-          if (!student.linkedStudent || student.linkedStudent.toString() !== parentId) {
-            student.linkedStudent = parentId;
-            await student.save();
-          }
-        }
-      }
-    }
-
-    // SECURITY CHECK: Verify access
-    if (student) {
-      if (student.linkedStudent && student.linkedStudent.toString() !== parentId) {
-        student = null; // Reject if linked to different parent
-      } else if (!student.linkedStudent && student.guardianEmail?.toLowerCase().trim() !== parentEmail) {
-        student = null; // Reject if guardianEmail doesn't match
-      }
-    }
-
-    if (!student) {
-      return res.status(404).json({
-        success: false,
-        message: 'No student found linked to your account'
-      });
-    }
-
-    const exams = await Exam.find(buildReportExamQuery({ academicYear, term, examType })).select('_id');
-    const entries = await loadReportEntries({ student: student._id, exam: { $in: exams.map(exam => exam._id) } }, true);
-    const allResults = entries.map(entry => {
-      const report = buildResultReport(entry.exam, entry);
-      return {
-        examId: entry.exam._id,
-        examName: entry.exam.name || entry.exam.examName,
-        examType: entry.exam.examType,
-        examDate: entry.exam.examDate,
-        academicYear: entry.exam.academicYear,
-        totalMarksObtained: report.complete ? report.total : null,
-        totalMaxMarks: report.maximum,
-        overallPercentage: report.percentage,
-        overallGrade: report.grade || '-',
-        isPassed: report.status === 'Pass',
-        resultStatus: report.status,
-        subjectMarks: report.rows.map(row => ({ subject: row.id, subjectName: row.name, marksObtained: row.obtained, maxMarks: row.maximum, remarks: row.remarks, status: row.status })),
-        attendance: report.status === 'Absent' ? 'absent' : 'present'
-      };
-    }).sort((a, b) => new Date(b.examDate || 0) - new Date(a.examDate || 0));
-
-    res.json({
-      success: true,
-      data: allResults
-    });
+    const filters = Object.fromEntries(['academicYear', 'term', 'examType']
+      .filter(key => typeof req.query[key] === 'string' && req.query[key].trim())
+      .map(key => [key, req.query[key].trim()]));
+    const [students, exams] = await Promise.all([
+      Student.find(parentResultStudentScope(req.user)).select('_id'),
+      Exam.find(buildReportExamQuery(filters)).select('_id')
+    ]);
+    const entries = await loadReportEntries({
+      student: { $in: students.map(student => student._id) },
+      exam: { $in: exams.map(exam => exam._id) }
+    }, true);
+    const data = entries.map(entry => ({
+      examId: entry.exam._id,
+      examName: entry.exam.name || entry.exam.examName,
+      examDate: entry.exam.examDate,
+      academicYear: entry.exam.academicYear,
+      studentId: entry.student._id,
+      studentName: entry.student.fullName,
+      publishedAt: resultPublicationDate(entry.exam, entry)
+    })).sort((a, b) => new Date(b.publishedAt || b.examDate || 0) - new Date(a.publishedAt || a.examDate || 0));
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ success: true, data });
   } catch (error) {
-    console.error('Error fetching exam marks:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch exam marks',
-      error: error.message
-    });
+    console.error('Error fetching published exam cards:', error);
+    res.status(500).json({ success: false, message: 'Failed to load published results' });
+  }
+});
+
+router.get('/results/:examId/:studentId/pdf', auth, permit(ROLES.PARENT), async (req, res) => {
+  try {
+    const { examId, studentId } = req.params;
+    if (![examId, studentId].every(id => mongoose.isObjectIdOrHexString(id))) {
+      return res.status(404).json({ success: false, message: 'Published result not found' });
+    }
+    const student = await Student.exists({ ...parentResultStudentScope(req.user), _id: studentId });
+    if (!student) return res.status(404).json({ success: false, message: 'Published result not found' });
+
+    const [entry] = await loadReportEntries({ student: studentId, exam: examId }, true);
+    if (!entry || entry.exam.isDeleted) return res.status(404).json({ success: false, message: 'Published result not found' });
+    await sendReportPdf(res, 'student-progress-report.pdf',
+      output => generateStudentMarksheet(entry.student, entry.exam, [entry], output), 'inline');
+  } catch (error) {
+    console.error('Error generating published exam card:', error);
+    res.status(500).json({ success: false, message: 'Failed to open result PDF' });
   }
 });
 
