@@ -138,7 +138,7 @@ function studentCard(doc, student, exam, entry) {
 
 function signatures(doc, y) {
   [40, doc.page.width - 220].forEach(x => doc.moveTo(x, y).lineTo(x + 180, y).lineWidth(0.7).stroke(muted));
-  text(doc, 'Academic In-charge', 40, y + 9, 180, 10, true, 'center');
+  text(doc, 'Class Teacher', 40, y + 9, 180, 10, true, 'center');
   text(doc, 'Principal', doc.page.width - 220, y + 9, 180, 10, true, 'center');
 }
 
