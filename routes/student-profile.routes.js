@@ -4,6 +4,7 @@ import { auth } from '../middleware/auth.js';
 import { permit } from '../middleware/rbac.js';
 import { ROLES } from '../utils/roles.js';
 import Student from '../models/Student.js';
+import Teacher from '../models/Teacher.js';
 import DailyAttendance from '../models/DailyAttendance.js';
 import AttendanceSession from '../models/AttendanceSession.js';
 import ExamMarks from '../models/ExamMarks.js';
@@ -456,7 +457,7 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), async (req, res) =>
       });
     }
 
-    const [attendanceRecords, sessions, examMarks, classAttendance] = await Promise.all([
+    const [attendanceRecords, sessions, examMarks, classAttendance, teacherProfiles] = await Promise.all([
       DailyAttendance.find({ student: studentId })
         .sort({ attendanceDate: -1 })
         .limit(30)
@@ -476,8 +477,12 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), async (req, res) =>
         .limit(30)
         .populate('subjectClass', 'className subject')
         .populate('conductedBy', 'fullName')
-        .lean()
+        .lean(),
+      Teacher.find({ 'studentAudience.assignedStudents': student._id })
+        .select('user').populate('user', 'fullName').lean()
     ]);
+    const assignedTeachers = teacherProfiles.map(teacher => teacher.user?.fullName?.trim())
+      .filter(Boolean).sort((a, b) => a.localeCompare(b));
 
     const attendance = buildAttendanceSummary(attendanceRecords, sessions);
     const exams = buildExamSummary(examMarks);
@@ -526,6 +531,7 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), async (req, res) =>
       success: true,
       data: {
         student: formatStudentInfo(student),
+        assignedTeachers,
         wellness: WELLNESS_ROLES.includes(userRole) ? await loadStudentWellness(student) : undefined,
         attendance,
         classAttendance: {

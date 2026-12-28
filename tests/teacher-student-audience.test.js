@@ -4,6 +4,7 @@ import express from 'express';
 import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
+import profileRouter from '../routes/student-profile.routes.js';
 import teacherRouter from '../routes/teacher-management.routes.js';
 import examRouter from '../routes/exam-management.routes.js';
 import Student from '../models/Student.js';
@@ -20,7 +21,7 @@ test('a teacher profile saves the same active roster as the exam custom audience
     const admin = id(), teacherUser = id(), otherTeacher = id(), parent = id(), department = id(), shakha = id();
     const teacher = id(), fromRule = id(), manuallyAdded = id(), leftOut = id();
     await User.collection.insertMany([
-      { _id: admin, role: 'Admin' }, { _id: teacherUser, role: 'Teacher' },
+      { _id: admin, role: 'Admin' }, { _id: teacherUser, role: 'Teacher', fullName: 'Sample Teacher' },
       { _id: otherTeacher, role: 'Teacher' }, { _id: parent, role: 'Parent' }
     ]);
     await Teacher.collection.insertOne({ _id: teacher, user: teacherUser, employeeId: 'SAMPLE-1' });
@@ -29,7 +30,7 @@ test('a teacher profile saves the same active roster as the exam custom audience
       { _id: manuallyAdded, fullName: 'Sample B', status: 'active', isActive: true },
       { _id: leftOut, fullName: 'Sample C', department, subDepartments: [shakha], status: 'leftout', isActive: false }
     ]);
-    const app = express().use(express.json()).use('/teachers', teacherRouter).use('/exams', examRouter);
+    const app = express().use(express.json()).use('/teachers', teacherRouter).use('/exams', examRouter).use('/profiles', profileRouter);
     server = await new Promise(resolve => {
       const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
     });
@@ -63,8 +64,14 @@ test('a teacher profile saves the same active roster as the exam custom audience
     assert.deepEqual(restored.students.map(student => student._id), [String(fromRule), String(manuallyAdded)]);
     assert.deepEqual(restored.customStudents, [String(fromRule), String(manuallyAdded)]);
     assert.equal(restored.audienceCriteria.length, 2);
+    const profilePath = '/profiles/' + fromRule;
+    const studentProfile = await call(admin, 'Admin', profilePath);
+    assert.equal(studentProfile.status, 200);
+    assert.deepEqual((await studentProfile.json()).data.assignedTeachers, ['Sample Teacher']);
+    assert.equal((await call(parent, 'Parent', profilePath)).status, 403);
     assert.equal((await call(admin, 'Admin', endpoint, 'PUT', { audienceCriteria: [], customStudents: [] })).status, 200);
     assert.deepEqual((await (await call(admin, 'Admin', endpoint)).json()).students, []);
+    assert.deepEqual((await (await call(admin, 'Admin', profilePath)).json()).data.assignedTeachers, []);
   } finally {
     if (server) await new Promise(resolve => server.close(resolve));
     await mongoose.disconnect();
