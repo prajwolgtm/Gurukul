@@ -13,7 +13,7 @@ export const oid = mongoose.Schema.Types.ObjectId;
 export const validators = {
   email: {
     validator: function(email) {
-      return /^\w+([\.-]?\w+)*@\w+([\.-]?\w+)*(\.\w{2,3})+$/.test(email);
+      return /^[a-z0-9.!#$%&'*+\/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i.test(email);
     },
     message: 'Please enter a valid email address'
   },

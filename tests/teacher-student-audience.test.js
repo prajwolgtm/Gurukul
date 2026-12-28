@@ -21,9 +21,12 @@ test('a teacher profile saves the same active roster as the exam custom audience
     const admin = id(), teacherUser = id(), otherTeacher = id(), parent = id(), department = id(), shakha = id();
     const teacher = id(), secondTeacherProfile = id(), fromRule = id(), manuallyAdded = id(), leftOut = id();
     await User.collection.insertMany([
-      { _id: admin, role: 'Admin' }, { _id: teacherUser, role: 'Teacher', fullName: 'Sample Teacher' },
-      { _id: otherTeacher, role: 'Teacher' }, { _id: parent, role: 'Parent' }
+      { _id: admin, role: 'Admin', email: 'admin@example.test' },
+      { _id: teacherUser, role: 'Teacher', fullName: 'Sample Teacher', email: 'old@example.test' },
+      { _id: otherTeacher, role: 'Teacher', email: 'other@example.test' },
+      { _id: parent, role: 'Parent', email: 'family@example.test' }
     ]);
+    await User.collection.createIndex({ email: 1 }, { unique: true });
     await Teacher.collection.insertMany([
       { _id: teacher, user: teacherUser, employeeId: 'SAMPLE-1' },
       { _id: secondTeacherProfile, user: otherTeacher, employeeId: 'SAMPLE-2' }
@@ -45,6 +48,23 @@ test('a teacher profile saves the same active roster as the exam custom audience
       },
       body: body && JSON.stringify(body)
     });
+    const teacherProfile = '/teachers/' + teacher;
+    assert.equal((await call(parent, 'Parent', teacherProfile, 'PUT', { email: 'blocked@example.test' })).status, 403);
+    assert.equal((await call(admin, 'Admin', teacherProfile, 'PUT', { email: 'invalid' })).status, 400);
+    const duplicate = await call(admin, 'Admin', teacherProfile, 'PUT', { email: ' OTHER@example.test ', qualification: 'Should not save' });
+    assert.equal(duplicate.status, 409);
+    assert.equal((await duplicate.json()).field, 'email');
+    assert.equal((await Teacher.findById(teacher)).qualification, undefined);
+    const invalidProfile = await call(admin, 'Admin', teacherProfile, 'PUT', { email: 'unsaved@example.test', experience: -3 });
+    assert.equal(invalidProfile.status, 400);
+    assert.equal((await User.findById(teacherUser)).email, 'old@example.test');
+    const changed = await call(admin, 'Admin', teacherProfile, 'PUT', { email: ' New+Staff@example.education ', qualification: 'Sample qualification' });
+    assert.equal(changed.status, 200);
+    assert.equal((await changed.json()).teacher.user.email, 'new+staff@example.education');
+    assert.equal((await User.findOne({ email: 'new+staff@example.education' }))._id.toString(), String(teacherUser));
+    assert.equal(await User.exists({ email: 'old@example.test' }), null);
+    assert.equal((await Teacher.findById(teacher)).qualification, 'Sample qualification');
+
     const endpoint = '/teachers/' + teacher + '/student-audience';
     const audience = {
       audienceCriteria: [

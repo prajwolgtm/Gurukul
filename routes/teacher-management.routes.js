@@ -316,7 +316,7 @@ router.put('/:id', auth, async (req, res) => {
     const userId = req.user.id;
 
     const teacher = await Teacher.findById(req.params.id).populate('user');
-    if (!teacher) {
+    if (!teacher?.user) {
       return res.status(404).json({
         success: false,
         message: 'Teacher not found'
@@ -335,7 +335,7 @@ router.put('/:id', auth, async (req, res) => {
     }
 
     const {
-      fullName, phone, role, employeeId,
+      fullName, email, phone, role, employeeId,
       motherName, spouseName, dateOfBirth, religion, category, nationality, languages,
       qualification, specialization, veda, shakha, educationalBackground, experience,
       joiningDate, departments, subDepartments, batches,
@@ -357,13 +357,16 @@ router.put('/:id', auth, async (req, res) => {
       return res.status(403).json({ success: false, message: 'You cannot manage this account.' });
     }
 
-    // Update user account
-    if (fullName || phone !== undefined || role) {
-      await User.findByIdAndUpdate(teacher.user._id, {
-        ...(fullName && { fullName }),
-        ...(phone !== undefined && { phone })
-      });
+    if (email !== undefined && (typeof email !== 'string' || !email.trim())) {
+      return res.status(400).json({ success: false, field: 'email', message: 'Please enter a valid email address.' });
     }
+    const normalizedEmail = email?.trim().toLowerCase();
+    const accountUpdate = {
+      ...(fullName && fullName !== teacher.user.fullName && { fullName }),
+      ...(phone !== undefined && phone !== teacher.user.phone && { phone }),
+      ...(normalizedEmail && normalizedEmail !== teacher.user.email && { email: normalizedEmail })
+    };
+    if (accountUpdate.email) await User.validate({ email: normalizedEmail }, ['email']);
 
     // Update teacher profile
     const updateData = {
@@ -398,11 +401,26 @@ router.put('/:id', auth, async (req, res) => {
     if (batches !== undefined) updateData.batches = batches || teacher.batches;
     if (subjects !== undefined) updateData.subjects = subjects || teacher.subjects;
     
-    const updatedTeacher = await Teacher.findByIdAndUpdate(
-      req.params.id,
-      updateData,
-      { new: true, runValidators: true }
-    ).populate([
+    const updated = await mongoose.connection.transaction(async session => {
+      if (Object.keys(accountUpdate).length) {
+        const result = await User.updateOne(
+          { _id: teacher.user._id, role: teacher.user.role },
+          { $set: accountUpdate },
+          { session }
+        );
+        if (!result.matchedCount) return false;
+      }
+      const profileFilter = { _id: teacher._id, user: teacher.user._id };
+      if (Object.keys(updateData).length) {
+        await Teacher.updateOne(profileFilter, { $set: updateData }, { session, runValidators: true }).orFail();
+      } else {
+        await Teacher.findOne(profileFilter).select('_id').session(session).orFail();
+      }
+      return true;
+    });
+    if (!updated) return res.status(409).json({ success: false, message: 'This account changed. Reopen the teacher profile and try again.' });
+
+    const updatedTeacher = await Teacher.findById(teacher._id).populate([
       { path: 'user', select: 'fullName email phone role isActive' },
       { path: 'departments', select: 'name code' },
       { path: 'subDepartments', select: 'name code' },
@@ -416,7 +434,25 @@ router.put('/:id', auth, async (req, res) => {
       teacher: updatedTeacher
     });
   } catch (error) {
-    console.error('Error updating teacher:', error);
+    if (error.code === 11000) {
+      const emailConflict = Boolean(error.keyPattern?.email);
+      return res.status(409).json({
+        success: false,
+        ...(emailConflict && { field: 'email' }),
+        message: emailConflict ? 'This email is already used by another account.' : 'This employee ID is already in use.'
+      });
+    }
+    if (error.name === 'ValidationError' || error.name === 'CastError') {
+      const field = error.path || Object.keys(error.errors || {})[0];
+      return res.status(400).json({
+        success: false, field,
+        message: field === 'email' ? 'Please enter a valid email address.' : 'Check the teacher details and try again.'
+      });
+    }
+    if (error.name === 'DocumentNotFoundError') {
+      return res.status(404).json({ success: false, message: 'Teacher not found' });
+    }
+    console.error('Error updating teacher:', error.name);
     res.status(500).json({
       success: false,
       message: 'Error updating teacher',
