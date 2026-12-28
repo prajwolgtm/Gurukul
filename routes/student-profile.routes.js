@@ -1,8 +1,8 @@
 import express from 'express';
 import mongoose from 'mongoose';
-import { auth } from '../middleware/auth.js';
+import { auth, officeActionAuth } from '../middleware/auth.js';
 import { permit } from '../middleware/rbac.js';
-import { ROLES } from '../utils/roles.js';
+import { ROLES, STUDENT_WALLET_ROLES } from '../utils/roles.js';
 import Student from '../models/Student.js';
 import Teacher from '../models/Teacher.js';
 import DailyAttendance from '../models/DailyAttendance.js';
@@ -48,11 +48,6 @@ const NOTE_DELETE_ROLES = [
 
 const NOTE_CATEGORIES = new Set(['general', 'academic', 'attendance', 'behaviour', 'health', 'hostel']);
 const NOTE_VISIBILITY = new Set(['staff', 'management', 'all']);
-const WALLET_EDIT_ROLES = [
-  ROLES.ADMIN,
-  ROLES.COORDINATOR,
-  ROLES.PRINCIPAL
-];
 
 const ATTENDANCE_STATUSES = ['Present', 'Absent', 'Sick', 'Leave'];
 
@@ -492,7 +487,7 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), requireAssignedStud
     const exams = buildExamSummary(examMarks);
     const canSeeManagement = await managementNoteScope(req.user);
     const notes = sanitizeNotes((student.notes || []).filter(note => noteIsVisible(note, userRole, canSeeManagement(student))));
-    const wallet = buildWalletSummary(student);
+    const canManageWallet = STUDENT_WALLET_ROLES.includes(userRole);
 
     // Process class attendance
     const classAttendanceData = classAttendance.map(session => {
@@ -548,13 +543,14 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), requireAssignedStud
           }
         },
         exams,
-        wallet,
+        ...(canManageWallet && { wallet: buildWalletSummary(student) }),
         notes: {
           items: notes,
           total: notes.length,
           latestUpdate: notes[0]?.createdAt || null
         },
         permissions: {
+          canManageWallet,
           canAddNotes: NOTE_MANAGER_ROLES.includes(req.user.role),
           canEditNotes: NOTE_EDIT_ROLES.includes(req.user.role),
           canDeleteNotes: NOTE_DELETE_ROLES.includes(req.user.role)
@@ -761,7 +757,7 @@ router.post('/:studentId/notes', auth, permit(...NOTE_MANAGER_ROLES), requireAss
 });
 
 // POST /api/student-profile/:studentId/wallet/transactions
-router.post('/:studentId/wallet/transactions', auth, permit(...NOTE_EDIT_ROLES), async (req, res) => {
+router.post('/:studentId/wallet/transactions', officeActionAuth, permit(...STUDENT_WALLET_ROLES), async (req, res) => {
   try {
     const { studentId } = req.params;
     const { type, amount, source, creditRemark, debitRemark, reference } = req.body;
@@ -846,8 +842,8 @@ router.post('/:studentId/wallet/transactions', auth, permit(...NOTE_EDIT_ROLES),
 });
 
 // PUT /api/student-profile/:studentId/wallet/transactions/:txId
-// Edit wallet transaction remarks/source/reference (admin-level only)
-router.put('/:studentId/wallet/transactions/:txId', auth, permit(...WALLET_EDIT_ROLES), async (req, res) => {
+// Edit wallet transaction remarks, source and reference
+router.put('/:studentId/wallet/transactions/:txId', officeActionAuth, permit(...STUDENT_WALLET_ROLES), async (req, res) => {
   try {
     const { studentId, txId } = req.params;
     const { source, remark, reference } = req.body;

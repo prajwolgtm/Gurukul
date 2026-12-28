@@ -36,12 +36,17 @@ test('a teacher profile saves the same active roster as the exam custom audience
     await mongoose.connect(mongo.getUri(), { autoIndex: false });
     const id = () => new mongoose.Types.ObjectId();
     const admin = id(), teacherUser = id(), otherTeacher = id(), parent = id(), department = id(), shakha = id();
+    const office = id(), hod = id(), coordinator = id(), principal = id();
     const teacher = id(), secondTeacherProfile = id(), fromRule = id(), manuallyAdded = id(), leftOut = id(), outside = id();
     await User.collection.insertMany([
       { _id: admin, role: 'Admin', email: 'admin@example.test' },
       { _id: teacherUser, role: 'Teacher', fullName: 'Sample Teacher', email: 'old@example.test' },
       { _id: otherTeacher, role: 'Teacher', email: 'other@example.test' },
-      { _id: parent, role: 'Parent', email: 'family@example.test' }
+      { _id: parent, role: 'Parent', email: 'family@example.test' },
+      { _id: office, role: 'Office Staff', email: 'office@example.test' },
+      { _id: hod, role: 'HOD', email: 'hod@example.test' },
+      { _id: coordinator, role: 'Coordinator', email: 'coordinator@example.test' },
+      { _id: principal, role: 'Principal', email: 'principal@example.test' }
     ]);
     await User.collection.createIndex({ email: 1 }, { unique: true });
     await Teacher.collection.insertMany([
@@ -49,7 +54,9 @@ test('a teacher profile saves the same active roster as the exam custom audience
       { _id: secondTeacherProfile, user: otherTeacher, employeeId: 'SAMPLE-2' }
     ]);
     await Student.collection.insertMany([
-      { _id: fromRule, fullName: 'Sample A', department, subDepartments: [shakha], status: 'active', isActive: true },
+      { _id: fromRule, fullName: 'Sample A', admissionNo: 'SAMPLE-A', dateOfBirth: new Date('2014-01-01'),
+        gender: 'Male', fatherName: 'Sample Guardian', guardianPhone: '1234567890',
+        department, subDepartments: [shakha], status: 'active', isActive: true },
       { _id: manuallyAdded, fullName: 'Sample B', status: 'active', isActive: true },
       { _id: leftOut, fullName: 'Sample C', department, subDepartments: [shakha], status: 'leftout', isActive: false },
       { _id: outside, fullName: 'Unassigned Student', status: 'active', isActive: true }
@@ -226,7 +233,29 @@ test('a teacher profile saves the same active roster as the exam custom audience
     assert.equal(note.status, 201);
     const { note: savedNote } = await note.json();
     assert.equal((await call(teacherUser, 'Teacher', profilePath + '/notes/' + savedNote.id, 'PUT', { content: 'Denied' })).status, 403);
-    assert.equal((await call(teacherUser, 'Teacher', profilePath + '/wallet/transactions', 'POST', { type: 'credit', amount: 1 })).status, 403);
+    assert.equal(teacherProfileData.data.permissions.canManageWallet, false);
+    assert.equal(teacherProfileData.data.wallet, undefined);
+    const walletPath = profilePath + '/wallet/transactions';
+    const officeCredit = await call(office, 'Office Staff', walletPath, 'POST', { type: 'credit', amount: 100 });
+    assert.equal(officeCredit.status, 201);
+    const credited = await officeCredit.json();
+    assert.equal(credited.wallet.currentBalance, 100);
+    const editPath = walletPath + '/' + credited.wallet.recentTransactions[0].id;
+    assert.equal((await call(office, 'Office Staff', editPath, 'PUT', { remark: 'Office deposit' })).status, 200);
+    for (const [actor, role] of [[admin, 'Admin'], [coordinator, 'Coordinator'], [principal, 'Principal']]) {
+      assert.equal((await call(actor, role, walletPath, 'POST', { type: 'debit', amount: 10 })).status, 201);
+    }
+    for (const [actor, role] of [[teacherUser, 'Teacher'], [hod, 'HOD'], [parent, 'Parent']]) {
+      assert.equal((await call(actor, role, walletPath, 'POST', { type: 'credit', amount: 1 })).status, 403);
+      assert.equal((await call(actor, role, editPath, 'PUT', { remark: 'Denied' })).status, 403);
+    }
+    const officeProfile = (await (await call(office, 'Office Staff', profilePath)).json()).data;
+    assert.equal(officeProfile.permissions.canManageWallet, true);
+    assert.equal(officeProfile.wallet.currentBalance, 70);
+    assert.equal(officeProfile.wallet.recentTransactions.find(tx => tx.id === credited.wallet.recentTransactions[0].id).creditRemark, 'Office deposit');
+    const hodStudent = (await (await call(hod, 'HOD', '/students/' + fromRule)).json()).student;
+    assert.equal(hodStudent.wallet, undefined);
+    assert.equal(hodStudent.walletTransactions, undefined);
 
     const ownRoster = await (await call(teacherUser, 'Teacher', '/teachers/my-students')).json();
     assert.deepEqual(ownRoster.students.map(student => student._id), [String(fromRule), String(manuallyAdded)]);

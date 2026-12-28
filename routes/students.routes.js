@@ -5,13 +5,18 @@ import Department from '../models/Department.js';
 import SubDepartment from '../models/SubDepartment.js';
 import Batch from '../models/Batch.js';
 import { auth } from '../middleware/auth.js';
-import { ROLES } from '../utils/roles.js';
+import { ROLES, STUDENT_WALLET_ROLES } from '../utils/roles.js';
 
 import { requireAssignedStudent, teacherStudentIds } from '../utils/teacherStudentScope.js';
 
 import { getStudentSelectFields } from '../utils/studentAudience.js';
 
 const router = express.Router();
+
+function studentProjection(role) {
+  if (role === ROLES.TEACHER) return getStudentSelectFields;
+  return STUDENT_WALLET_ROLES.includes(role) ? '' : '-wallet -walletTransactions';
+}
 
 // @route   GET /api/students
 // @desc    Get all students with filtering and pagination
@@ -179,7 +184,7 @@ router.get('/', auth, async (req, res) => {
       // Convert aggregation results back to Mongoose documents for population
       const studentIds = students.map(s => s._id);
       const populatedStudents = await Student.find({ _id: { $in: studentIds } })
-        .select(req.user.role === ROLES.TEACHER ? getStudentSelectFields : '')
+        .select(studentProjection(req.user.role))
         .populate([
           { path: 'department', select: 'name code' },
           { path: 'subDepartments', select: 'name code' },
@@ -212,7 +217,7 @@ router.get('/', auth, async (req, res) => {
 
     // Regular sorting for other fields
     const options = {
-      ...(req.user.role === ROLES.TEACHER && { select: getStudentSelectFields }),
+      select: studentProjection(req.user.role),
       page: parseInt(page),
       limit: parseInt(limit),
       sort: { [['fullName', 'fatherName', 'status'].includes(sortBy) ? sortBy : 'admissionNo']: sortOrder === 'desc' ? -1 : 1, _id: 1 },
@@ -253,7 +258,7 @@ router.get('/', auth, async (req, res) => {
 router.get('/:id', auth, requireAssignedStudent, async (req, res) => {
   try {
     const student = await Student.findById(req.params.id)
-      .select(req.user.role === ROLES.TEACHER ? getStudentSelectFields : '')
+      .select(studentProjection(req.user.role))
       .populate('department', 'name code')
       .populate('subDepartments', 'name code')
       .populate('batches', 'name code academicYear');
