@@ -13,7 +13,8 @@ import { auth } from '../middleware/auth.js';
 import { permit } from '../middleware/rbac.js';
 import { ROLES } from '../utils/roles.js';
 import { getCurrentAcademicYear, getAcademicYearFromDate } from '../utils/academicYear.js';
-import { buildExamSubjectsWithTeachers } from '../utils/subjectAccess.js';
+import { referenceId } from '../utils/resultReport.js';
+import { buildExamSubjectsWithTeachers, canEnterSubjectMarks, examMarksAudience } from '../utils/subjectAccess.js';
 
 import { toArray, buildExamStudentQuery, getStudentSelectFields, resolveCustomStudentIds } from '../utils/studentAudience.js';
 
@@ -307,10 +308,7 @@ router.get('/', auth, async (req, res) => {
       .populate('targetBatches', 'name code academicYear')
       .populate('subjects.subject', 'name code')
       .populate('subjects.teacherAccess.teacher', 'fullName email role')
-      .populate({
-        path: 'customStudents', select: 'admissionNo fullName',
-        ...(assignedIds && { match: { _id: { $in: assignedIds } } })
-      })
+      .populate('customStudents', 'admissionNo fullName')
       .populate('invigilators', 'fullName email role')
       .populate('createdBy', 'fullName email')
       .sort({ examDate: -1 });
@@ -353,60 +351,22 @@ router.get('/', auth, async (req, res) => {
     
     // Calculate eligible students count for each exam
     const examsWithCounts = await Promise.all(pagedExams.map(async (exam) => {
+      const delegated = assignedIds && exam.subjects.some(subject => canEnterSubjectMarks(subject, req.user.id));
+      const examData = exam.toObject();
+      if (assignedIds) {
+        const assigned = new Set(assignedIds.map(String));
+        examData.customStudents = examData.customStudents.filter(student => assigned.has(String(student?._id || student)));
+      }
       let count = 0;
       try {
-        if (exam.selectionType === 'custom') {
-          count = await Student.countDocuments({
-            _id: { $in: exam.customStudents || [] },
-            isActive: true,
-            status: 'active'
-          });
-        } else {
-          let studentQuery = {
-            ...(assignedIds && { _id: { $in: assignedIds } }),
-            isActive: true, 
-            status: 'active'
-          };
-          
-          if (exam.selectionType === 'department') {
-            if (exam.targetDepartments && exam.targetDepartments.length > 0) {
-              if (exam.targetDepartments.includes('__all__')) {
-                // All departments - count all active students
-                count = await Student.countDocuments(studentQuery);
-              } else {
-                studentQuery.department = { $in: exam.targetDepartments.map(d => d._id || d) };
-                count = await Student.countDocuments(studentQuery);
-              }
-            } else if (exam.targetDepartment) {
-              studentQuery.department = exam.targetDepartment._id || exam.targetDepartment;
-              count = await Student.countDocuments(studentQuery);
-            } else {
-              count = await Student.countDocuments(studentQuery);
-            }
-          } else if (exam.selectionType === 'subDepartment' && exam.targetSubDepartments.length > 0) {
-            studentQuery.subDepartments = { $in: exam.targetSubDepartments.map(sd => sd._id || sd) };
-            count = await Student.countDocuments(studentQuery);
-          } else if (exam.selectionType === 'batch' && exam.targetBatches.length > 0) {
-            studentQuery.batches = { $in: exam.targetBatches.map(b => b._id || b) };
-            count = await Student.countDocuments(studentQuery);
-          } else if (exam.selectionType === 'departmentStandard' && exam.targetDepartment && exam.targetDepartmentStandard) {
-            studentQuery.department = exam.targetDepartment._id || exam.targetDepartment;
-            studentQuery.currentStandard = exam.targetDepartmentStandard;
-            count = await Student.countDocuments(studentQuery);
-          } else if (exam.selectionType === 'standard' && exam.targetStandards && exam.targetStandards.length > 0) {
-            studentQuery.currentStandard = { $in: exam.targetStandards };
-            count = await Student.countDocuments(studentQuery);
-          }
-        }
+        const audience = await examMarksAudience(exam);
+        const query = assignedIds && !delegated
+          ? { $and: [audience, { _id: { $in: assignedIds } }] } : audience;
+        count = await Student.countDocuments(query);
       } catch (error) {
         console.error(`Error counting students for exam ${exam._id}:`, error);
-        count = 0;
       }
-      
-      return {
-        ...exam.toObject(),
-        eligibleStudentsCount: count
-      };
+      return { ...examData, eligibleStudentsCount: count };
     }));
 
     res.json({
@@ -453,117 +413,41 @@ router.get('/:id', auth, async (req, res) => {
 
     if ([ROLES.TEACHER, ROLES.HOD].includes(req.user.role)) {
       const userId = req.user.id.toString();
-      const hasAccess = exam.createdBy?._id?.toString() === userId ||
-        exam.invigilators.some(teacher => (teacher?._id || teacher).toString() === userId) ||
-        exam.subjects.some(subject => subject.teacherAccess?.some(link => (link.teacher?._id || link.teacher).toString() === userId));
+      const hasAccess = referenceId(exam.createdBy) === userId ||
+        exam.invigilators.some(teacher => referenceId(teacher) === userId) ||
+        exam.subjects.some(subject => subject.teacherAccess?.some(link => referenceId(link.teacher) === userId));
       if (!hasAccess) return res.status(403).json({ success: false, message: 'You do not have access to this exam.' });
     }
 
-    const assignedIds = req.user.role === ROLES.TEACHER ? await teacherStudentIds(req.user.id) : null;
-    const rosterScope = assignedIds ? { $and: [{ _id: { $in: assignedIds } }] } : {};
+    const teacher = req.user.role === ROLES.TEACHER;
+    const delegated = teacher && req.query.entryOnly === 'true' &&
+      exam.subjects.some(subject => canEnterSubjectMarks(subject, req.user.id));
+    const assignedIds = teacher ? await teacherStudentIds(req.user.id) : null;
+    const rosterScope = assignedIds && !delegated ? { _id: { $in: assignedIds } } : {};
+    const audience = await examMarksAudience(exam);
+    const findStudents = query => Student.find(query)
+      .select(getStudentSelectFields)
+      .populate('department', 'name code')
+      .populate('subDepartments', 'name code')
+      .populate('batches', 'name code academicYear');
+    const eligibleStudents = await findStudents({ $and: [audience, rosterScope] });
+
+    // Delegated marks access is limited to the current exam audience.
+    let studentsWithResults = [];
+    if (!delegated) {
+      const [results, marks] = await Promise.all([
+        ExamResult.distinct('student', { exam: exam._id }),
+        ExamMarks.distinct('student', { exam: exam._id })
+      ]);
+      if (results.length || marks.length) {
+        studentsWithResults = await findStudents({
+          $and: [rosterScope, { _id: { $in: [...results, ...marks] }, isActive: true, status: 'active' }]
+        });
+      }
+    }
     if (assignedIds) {
       const assigned = new Set(assignedIds.map(String));
       exam.customStudents = exam.customStudents.filter(student => assigned.has(String(student?._id || student)));
-    }
-
-    // Get students for this exam
-    // Priority 1: Students who have results (preserve historical data)
-    // Priority 2: Students who were eligible at exam creation time
-    let eligibleStudents = [];
-    let studentsWithResults = [];
-
-    // Check if exam has results - if yes, get students from results (preserves historical data)
-    const results = await ExamResult.find({ exam: exam._id }).select('student').lean();
-    const marks = await ExamMarks.find({ exam: exam._id }).select('student').lean();
-    
-    const studentIdsFromResults = [
-      ...results.map(r => r.student),
-      ...marks.map(m => m.student)
-    ].filter(Boolean);
-
-    if (studentIdsFromResults.length > 0) {
-      // Exam has results - show students from results (regardless of current status)
-      studentsWithResults = await Student.find({
-        ...rosterScope,
-        _id: { $in: studentIdsFromResults },
-        isActive: true,
-        status: 'active'
-      })
-        .select(getStudentSelectFields)
-        .populate('department', 'name code')
-        .populate('subDepartments', 'name code')
-        .populate('batches', 'name code academicYear')
-        .sort({ fullName: 1 });
-    }
-
-    // Get eligible students based on exam scope (for exams without results yet)
-    if (exam.selectionType === 'custom') {
-      // For custom exams, use stored customStudents list
-      eligibleStudents = await Student.find({
-        ...rosterScope,
-        _id: { $in: exam.customStudents.map(s => s._id || s) },
-        isActive: true,
-        status: 'active'
-      })
-        .select(getStudentSelectFields)
-        .populate('department', 'name code')
-        .populate('subDepartments', 'name code')
-        .populate('batches', 'name code academicYear')
-        .sort({ fullName: 1 });
-    } else {
-      let studentQuery = {
-        ...rosterScope,
-        isActive: true,
-        status: 'active' // Only active students for new exams
-      };
-
-      if (exam.selectionType === 'department') {
-        // Handle multiple departments or "All Departments"
-        if (exam.targetDepartments && exam.targetDepartments.length > 0) {
-          if (exam.targetDepartments.includes('__all__')) {
-            // All departments - no filter needed
-          } else {
-            // Multiple specific departments
-            studentQuery.department = { $in: exam.targetDepartments.map(d => d._id || d) };
-          }
-        } else if (exam.targetDepartment) {
-          // Single department (backward compatibility)
-          studentQuery.department = exam.targetDepartment._id || exam.targetDepartment;
-        }
-      } else if (exam.selectionType === 'subDepartment' && exam.targetSubDepartments.length > 0) {
-        studentQuery.subDepartments = { $in: exam.targetSubDepartments.map(sd => sd._id || sd) };
-      } else if (exam.selectionType === 'batch' && exam.targetBatches.length > 0) {
-        studentQuery.batches = { $in: exam.targetBatches.map(b => b._id || b) };
-      } else if (exam.selectionType === 'departmentStandard' && exam.targetDepartment && exam.targetDepartmentStandard) {
-        studentQuery.department = exam.targetDepartment._id || exam.targetDepartment;
-        studentQuery.currentStandard = exam.targetDepartmentStandard;
-      } else if (exam.selectionType === 'standard' && exam.targetStandards && exam.targetStandards.length > 0) {
-        studentQuery.currentStandard = { $in: exam.targetStandards };
-      }
-
-      // Filter by academic year to prevent new students from appearing in old exams
-      // Match students whose batches match the exam's academic year
-      if (exam.academicYear && exam.targetBatches && exam.targetBatches.length > 0) {
-        // Get batch IDs that match the exam's academic year
-        const matchingBatches = await Batch.find({
-          _id: { $in: exam.targetBatches.map(b => b._id || b) },
-          academicYear: exam.academicYear
-        }).select('_id').lean();
-        
-        if (matchingBatches.length > 0) {
-          studentQuery.batches = { $in: matchingBatches.map(b => b._id) };
-        } else {
-          // If no batches match the academic year, set empty array to show no students
-          studentQuery.batches = { $in: [] };
-        }
-      }
-
-      eligibleStudents = await Student.find(studentQuery)
-        .select(getStudentSelectFields)
-        .populate('department', 'name code')
-        .populate('subDepartments', 'name code')
-        .populate('batches', 'name code academicYear')
-        .sort({ fullName: 1 });
     }
 
     // Keep pending eligible students visible after partial marks entry.

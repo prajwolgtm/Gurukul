@@ -7,6 +7,7 @@ import Student from '../models/Student.js';
 import Subject from '../models/Subject.js';
 import { auth } from '../middleware/auth.js';
 import { ROLES } from '../utils/roles.js';
+import { canEnterSubjectMarks, examMarksAudience } from '../utils/subjectAccess.js';
 import { referenceId } from '../utils/resultReport.js';
 
 import { requireAssignedStudent, teacherStudentIds } from '../utils/teacherStudentScope.js';
@@ -42,13 +43,14 @@ router.get('/exam/:examId', auth, async (req, res) => {
     }
 
     const visibleSubjects = teacherEntry
-      ? assignedSubjects.filter(item => item.teacherAccess.some(link => referenceId(link.teacher) === userId && link.permission === 'edit'))
+      ? assignedSubjects.filter(item => canEnterSubjectMarks(item, userId))
       : canReadAll ? exam.subjects : assignedSubjects;
     const allowedSubjectIds = new Set(visibleSubjects.map(item => referenceId(item.subject)));
     await exam.populate('subjects.subject', 'name code');
 
-    const studentFilter = { status: 'active', isActive: true };
-    if (req.user.role === ROLES.TEACHER) studentFilter._id = { $in: await teacherStudentIds(req.user.id) };
+    const studentFilter = teacherEntry
+      ? await examMarksAudience(exam) : { status: 'active', isActive: true };
+    if (req.user.role === ROLES.TEACHER && !teacherEntry) studentFilter._id = { $in: await teacherStudentIds(req.user.id) };
     if (search) {
       studentFilter.$or = [
         { fullName: { $regex: search, $options: 'i' } },
@@ -86,7 +88,7 @@ router.get('/exam/:examId', auth, async (req, res) => {
       examMarks: result.docs.map(document => {
         const marks = document.toObject();
         marks.subjectMarks = marks.subjectMarks.filter(item => allowedSubjectIds.has(referenceId(item.subject)));
-        return marks;
+        return teacherEntry ? { _id: marks._id, student: marks.student, subjectMarks: marks.subjectMarks } : marks;
       }),
       pagination: {
         currentPage: result.page,
@@ -239,10 +241,6 @@ router.post('/', auth, async (req, res) => {
       });
     }
 
-    if (userRole === ROLES.TEACHER && !(await teacherStudentIds(userId)).some(id => String(id) === String(student))) {
-      return res.status(403).json({ success: false, message: 'You can only enter marks for students assigned to you.' });
-    }
-
     // Verify exam and student exist
     const [examDoc, studentDoc] = await Promise.all([
       Exam.findById(exam),
@@ -262,6 +260,10 @@ router.post('/', auth, async (req, res) => {
         return !config?.teacherAccess?.some(link => link.teacher.toString() === userId.toString() && link.permission === 'edit');
       });
       if (unauthorized) return res.status(403).json({ success: false, message: 'You can edit marks only for subjects assigned to you.' });
+    }
+
+    if (userRole === ROLES.TEACHER && !(await teacherStudentIds(userId)).some(id => String(id) === String(student))) {
+      return res.status(403).json({ success: false, message: 'Use subject-wise marks entry for your exam assignment.' });
     }
 
     if (!studentDoc) {
@@ -543,9 +545,11 @@ router.post('/subject-bulk', auth, async (req, res) => {
       (row.marksObtained !== '' && row.marksObtained !== null && row.marksObtained !== undefined)
     ));
     if (userRole === ROLES.TEACHER) {
-      const assigned = new Set((await teacherStudentIds(userId)).map(String));
-      if (activeRows.some(row => !assigned.has(String(row.student)))) {
-        return res.status(403).json({ success: false, message: 'You can only enter marks for students assigned to you.' });
+      const studentIds = [...new Set(activeRows.map(row => String(row.student)))];
+      const audience = await examMarksAudience(exam);
+      const eligible = await Student.countDocuments({ $and: [audience, { _id: { $in: studentIds } }] });
+      if (eligible !== studentIds.length) {
+        return res.status(403).json({ success: false, message: 'You can only enter marks for students eligible for this exam.' });
       }
     }
     const publishedStudents = new Set((await ExamResult.distinct('student', {
@@ -666,8 +670,7 @@ router.post('/subject-bulk', auth, async (req, res) => {
           marksObtained,
           marksId: examMarks._id,
           subjectMark: examMarks.subjectMarks.find(mark => String(mark.subject) === String(subjectId)),
-          overallPercentage: examMarks.overallPercentage,
-          isPassed: examMarks.isPassed
+          ...(userRole !== ROLES.TEACHER && { overallPercentage: examMarks.overallPercentage, isPassed: examMarks.isPassed })
         });
       } catch (error) {
         results.errors.push({

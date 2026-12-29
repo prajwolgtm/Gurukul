@@ -17,21 +17,20 @@ import SubDepartment from '../models/SubDepartment.js';
 
 import { assignedClassFilter, teacherStudentIds } from '../utils/teacherStudentScope.js';
 
+import { canEnterSubjectMarks, examMarksAudience } from '../utils/subjectAccess.js';
 import { buildExamStudentQuery } from '../utils/studentAudience.js';
 import { loadReportEntries } from '../utils/resultReportData.js';
 import { buildResultReport, isResultPublished, referenceId, resultPublicationDate } from '../utils/resultReport.js';
 
 const router = express.Router();
 
-async function getPendingMarks(exams, roster, teacherId) {
+async function getPendingMarks(exams, teacherId) {
   const entries = await Promise.all(exams.filter(exam =>
     !exam.resultsPublished && ['scheduled', 'ongoing', 'completed'].includes(exam.status)
   ).map(async exam => {
-    const editable = exam.subjects.filter(subject => subject.subject && subject.teacherAccess.some(link =>
-      referenceId(link.teacher) === String(teacherId) && link.permission === 'edit'
-    ));
+    const editable = exam.subjects.filter(subject => subject.subject && canEnterSubjectMarks(subject, teacherId));
     if (!editable.length) return [];
-    const students = await Student.find({ $and: [roster, buildExamStudentQuery(exam)] })
+    const students = await Student.find(await examMarksAudience(exam))
       .select('fullName admissionNo').sort({ fullName: 1 }).lean();
     const query = { exam: exam._id, student: { $in: students.map(student => student._id) } };
     const [marks, results] = await Promise.all([
@@ -101,6 +100,7 @@ router.get('/summary', auth, async (req, res) => {
       }
       return false;
     });
+    const yearExams = exams;
     if (teacher) {
       const matches = assignedIds.length ? await Promise.all(exams.map(exam =>
         Student.exists({ $and: [roster, buildExamStudentQuery(exam)] })
@@ -140,7 +140,7 @@ router.get('/summary', auth, async (req, res) => {
         { $project: { count: 1, name: { $arrayElemAt: ['$info.name', 0] } } },
         { $sort: { count: -1, name: 1 } }
       ]),
-      teacher ? getPendingMarks(exams, roster, userId) : []
+      teacher ? getPendingMarks(yearExams, userId) : []
     ]);
     const branchesByDepartment = new Map();
     for (const branch of branchCounts) {

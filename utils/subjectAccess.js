@@ -1,3 +1,28 @@
+import Batch from '../models/Batch.js';
+import { buildExamStudentQuery } from './studentAudience.js';
+import { referenceId } from './resultReport.js';
+
+export const canEnterSubjectMarks = (subject, userId) => subject.teacherAccess?.some(link =>
+  referenceId(link.teacher) === String(userId) && link.permission === 'edit'
+);
+
+export async function examMarksAudience(exam) {
+  const query = buildExamStudentQuery(exam);
+  const missingTarget = (exam.selectionType === 'subDepartment' && !query.subDepartments)
+    || (exam.selectionType === 'batch' && !query.batches)
+    || (exam.selectionType === 'standard' && !query.currentStandard)
+    || (exam.selectionType === 'departmentStandard' && (!query.department || !query.currentStandard));
+  if (missingTarget) return { ...query, _id: { $in: [] } };
+  if (exam.academicYear && exam.targetBatches?.length) {
+    const matchingBatches = await Batch.distinct('_id', {
+      _id: { $in: exam.targetBatches.map(referenceId) },
+      academicYear: exam.academicYear
+    });
+    query.batches = { $in: matchingBatches };
+  }
+  return query;
+}
+
 export const buildExamSubjectsWithTeachers = async (subjectConfigs) => {
   return Promise.all(subjectConfigs.map(async config => {
     const source = typeof config === 'string' ? {} : config;

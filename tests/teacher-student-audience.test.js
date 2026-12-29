@@ -14,6 +14,7 @@ import ExamResult from '../models/ExamResult.js';
 import ClassAttendance from '../models/ClassAttendance.js';
 import SubjectClass from '../models/SubjectClass.js';
 import Subject from '../models/Subject.js';
+import SubDepartment from '../models/SubDepartment.js';
 import classesRouter from '../routes/classes.routes.js';
 import classAttendanceRouter from '../routes/class-attendance.routes.js';
 import subjectsRouter from '../routes/subjects.routes.js';
@@ -123,13 +124,19 @@ test('a teacher profile saves the same active roster as the exam custom audience
     assert.equal((await call(parent, 'Parent', profilePath)).status, 403);
     const now = new Date();
     const academicYear = getAcademicYearFromDate(now);
-    const ownExam = id(), unrelatedExam = id(), ownClass = id(), unrelatedClass = id();
+    const ownExam = id(), unrelatedExam = id(), delegatedExam = id(), ownClass = id(), unrelatedClass = id();
     const assignedSubject = id(), otherSubject = id(), batch = id();
+    await SubDepartment.collection.insertOne({ _id: shakha, name: 'Shaakal', code: 'SHA', department });
     await Exam.collection.insertMany([
       { _id: ownExam, name: 'Assigned exam', selectionType: 'custom', customStudents: [fromRule, manuallyAdded, outside], academicYear, status: 'completed', invigilators: [teacherUser],
         subjects: [
           { subject: assignedSubject, maxMarks: 100, teacherAccess: [{ teacher: teacherUser, permission: 'edit' }] },
           { subject: otherSubject, maxMarks: 100, teacherAccess: [{ teacher: teacherUser, permission: 'view' }] }
+        ] },
+      { _id: delegatedExam, name: 'Shakha exam', selectionType: 'subDepartment', targetSubDepartments: [shakha],
+        academicYear, examDate: now, status: 'ongoing', subjects: [
+          { subject: otherSubject, maxMarks: 100, teacherAccess: [{ teacher: otherTeacher, permission: 'edit' }] },
+          { subject: assignedSubject, maxMarks: 100, teacherAccess: [{ teacher: otherTeacher, permission: 'view' }] }
         ] },
       { _id: unrelatedExam, name: 'Unassigned exam', selectionType: 'custom', customStudents: [outside], academicYear, status: 'completed' }
     ]);
@@ -173,7 +180,7 @@ test('a teacher profile saves the same active roster as the exam custom audience
     assert.equal(summary.data.statistics.attendance.absent, 0);
     assert.equal(summary.data.statistics.requests.leave.total, 1);
     assert.equal(summary.data.statistics.requests.visit.total, 1);
-    assert.deepEqual(summary.data.recentActivity.exams.map(exam => exam.name), ['Assigned exam']);
+    assert.deepEqual(summary.data.recentActivity.exams.map(exam => exam.name).sort(), ['Assigned exam', 'Shakha exam']);
     assert.deepEqual(summary.data.pendingMarks.map(item => [item.subjectId, item.students.map(student => student._id)]),
       [[String(assignedSubject), [String(manuallyAdded)]]]);
     const saveMark = (student, marksObtained) => call(teacherUser, 'Teacher', '/marks/subject-bulk', 'POST', {
@@ -240,6 +247,30 @@ test('a teacher profile saves the same active roster as the exam custom audience
     const emptySummary = await (await call(otherTeacher, 'Teacher', '/dashboard/summary')).json();
     assert.equal(emptySummary.data.statistics.students.total, 0);
     assert.deepEqual(emptySummary.data.recentActivity.exams, []);
+    assert.deepEqual(emptySummary.data.pendingMarks.map(entry => [entry.examId, entry.subjectId, entry.students.map(student => student._id)]),
+      [[String(delegatedExam), String(otherSubject), [String(fromRule)]]]);
+    const delegatedList = await (await call(otherTeacher, 'Teacher', '/exams?showAllYears=true')).json();
+    const adminList = await (await call(admin, 'Admin', '/exams?showAllYears=true')).json();
+    assert.equal(delegatedList.exams.find(exam => exam._id === String(delegatedExam)).eligibleStudentsCount, 1);
+    assert.equal(adminList.exams.find(exam => exam._id === String(delegatedExam)).eligibleStudentsCount, 1);
+    const delegatedPath = '/exams/' + delegatedExam;
+    const entryRoster = await (await call(otherTeacher, 'Teacher', delegatedPath + '?entryOnly=true')).json();
+    assert.deepEqual(entryRoster.eligibleStudents.map(student => student._id), [String(fromRule)]);
+    const generalExam = await (await call(otherTeacher, 'Teacher', delegatedPath)).json();
+    assert.deepEqual(generalExam.eligibleStudents, []);
+    assert.equal((await call(otherTeacher, 'Teacher', profilePath)).status, 403);
+    const saveDelegated = (student, subjectId) => call(otherTeacher, 'Teacher', '/marks/subject-bulk', 'POST', {
+      examId: delegatedExam, subjectId, marksRows: [{ student, marksObtained: 65 }]
+    });
+    assert.equal((await saveDelegated(manuallyAdded, otherSubject)).status, 403);
+    assert.equal((await saveDelegated(fromRule, assignedSubject)).status, 403);
+    const delegatedMark = await (await saveDelegated(fromRule, otherSubject)).json();
+    assert.equal(delegatedMark.results.success[0].marksObtained, 65);
+    const savedDelegated = await (await call(otherTeacher, 'Teacher', '/marks/exam/' + delegatedExam + '?entryOnly=true')).json();
+    assert.equal(savedDelegated.examMarks[0].subjectMarks[0].marksObtained, 65);
+    const afterDelegated = await (await call(otherTeacher, 'Teacher', '/dashboard/summary?academicYear=' + academicYear)).json();
+    assert.deepEqual(afterDelegated.data.pendingMarks, []);
+
     const listed = await (await call(teacherUser, 'Teacher', '/students')).json();
     assert.equal(listed.pagination.totalStudents, 2);
     assert.equal((await call(teacherUser, 'Teacher', '/students/' + outside)).status, 403);
