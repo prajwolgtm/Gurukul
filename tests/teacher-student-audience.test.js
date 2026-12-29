@@ -126,7 +126,7 @@ test('a teacher profile saves the same active roster as the exam custom audience
     const ownExam = id(), unrelatedExam = id(), ownClass = id(), unrelatedClass = id();
     const assignedSubject = id(), otherSubject = id(), batch = id();
     await Exam.collection.insertMany([
-      { _id: ownExam, name: 'Assigned exam', selectionType: 'custom', customStudents: [fromRule, manuallyAdded, outside], academicYear, status: 'completed',
+      { _id: ownExam, name: 'Assigned exam', selectionType: 'custom', customStudents: [fromRule, manuallyAdded, outside], academicYear, status: 'completed', invigilators: [teacherUser],
         subjects: [
           { subject: assignedSubject, maxMarks: 100, teacherAccess: [{ teacher: teacherUser, permission: 'edit' }] },
           { subject: otherSubject, maxMarks: 100, teacherAccess: [{ teacher: teacherUser, permission: 'view' }] }
@@ -187,6 +187,12 @@ test('a teacher profile saves the same active roster as the exam custom audience
     assert.equal(corrected.results.success[0].subjectMark.marksObtained, 14);
     const publishedMark = await (await saveMark(fromRule, 99)).json();
     assert.equal(publishedMark.results.errors[0].error, 'Published marks are locked.');
+    const entryOnly = await (await call(teacherUser, 'Teacher', '/marks/exam/' + ownExam + '?entryOnly=true')).json();
+    assert.deepEqual(entryOnly.exam.subjects.map(item => item.subject.name), ['Assigned subject']);
+    assert.deepEqual(entryOnly.examMarks[0].subjectMarks.map(item => item.subject.name), ['Assigned subject']);
+    const fullView = await (await call(teacherUser, 'Teacher', '/marks/exam/' + ownExam)).json();
+    assert.deepEqual(fullView.exam.subjects.map(item => item.subject.name), ['Assigned subject', 'Other subject']);
+
     const updatedDashboard = await (await call(teacherUser, 'Teacher', '/dashboard/summary?academicYear=' + academicYear)).json();
     assert.deepEqual(updatedDashboard.data.pendingMarks, []);
 

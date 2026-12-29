@@ -7,6 +7,7 @@ import Student from '../models/Student.js';
 import Subject from '../models/Subject.js';
 import { auth } from '../middleware/auth.js';
 import { ROLES } from '../utils/roles.js';
+import { referenceId } from '../utils/resultReport.js';
 
 import { requireAssignedStudent, teacherStudentIds } from '../utils/teacherStudentScope.js';
 
@@ -20,7 +21,7 @@ router.get('/exam/:examId', auth, async (req, res) => {
   if (req.user.role === ROLES.PARENT) return res.status(403).json({ success: false, message: 'Published results are available in the parent dashboard.' });
   try {
     const { examId } = req.params;
-    const { page = 1, limit = 50, search = '' } = req.query;
+    const { page = 1, limit = 50, search = '', entryOnly } = req.query;
 
     // Verify exam exists
     const exam = await Exam.findById(examId);
@@ -31,17 +32,20 @@ router.get('/exam/:examId', auth, async (req, res) => {
       });
     }
 
-    const allSubjectIds = exam.subjects.map(item => item.subject.toString());
-    const hasWholeExamView = exam.invigilators?.some(teacher => teacher.toString() === req.user.id.toString());
-    const allowedSubjectIds = canManageAllExamMarks(req.user.role) || hasWholeExamView
-      ? allSubjectIds
-      : exam.subjects
-          .filter(item => item.teacherAccess?.some(link => link.teacher.toString() === req.user.id.toString()))
-          .map(item => item.subject.toString());
-
-    if (allowedSubjectIds.length === 0) {
+    const userId = String(req.user.id);
+    const teacherEntry = req.user.role === ROLES.TEACHER && entryOnly === 'true';
+    const hasWholeExamView = exam.invigilators?.some(teacher => referenceId(teacher) === userId);
+    const assignedSubjects = exam.subjects.filter(item => item.teacherAccess?.some(link => referenceId(link.teacher) === userId));
+    const canReadAll = canManageAllExamMarks(req.user.role) || hasWholeExamView;
+    if (!canReadAll && !assignedSubjects.length && !(teacherEntry && referenceId(exam.createdBy) === userId)) {
       return res.status(403).json({ success: false, message: 'You do not have access to any subject in this exam.' });
     }
+
+    const visibleSubjects = teacherEntry
+      ? assignedSubjects.filter(item => item.teacherAccess.some(link => referenceId(link.teacher) === userId && link.permission === 'edit'))
+      : canReadAll ? exam.subjects : assignedSubjects;
+    const allowedSubjectIds = new Set(visibleSubjects.map(item => referenceId(item.subject)));
+    await exam.populate('subjects.subject', 'name code');
 
     const studentFilter = { status: 'active', isActive: true };
     if (req.user.role === ROLES.TEACHER) studentFilter._id = { $in: await teacherStudentIds(req.user.id) };
@@ -53,6 +57,7 @@ router.get('/exam/:examId', auth, async (req, res) => {
     }
     const activeStudents = await Student.find(studentFilter).select('_id').lean();
     const query = { exam: examId, student: { $in: activeStudents.map(student => student._id) } };
+    if (teacherEntry) query['subjectMarks.subject'] = { $in: [...allowedSubjectIds] };
 
     const options = {
       page: parseInt(page),
@@ -80,7 +85,7 @@ router.get('/exam/:examId', auth, async (req, res) => {
       success: true,
       examMarks: result.docs.map(document => {
         const marks = document.toObject();
-        marks.subjectMarks = marks.subjectMarks.filter(item => allowedSubjectIds.includes((item.subject?._id || item.subject).toString()));
+        marks.subjectMarks = marks.subjectMarks.filter(item => allowedSubjectIds.has(referenceId(item.subject)));
         return marks;
       }),
       pagination: {
@@ -94,7 +99,7 @@ router.get('/exam/:examId', auth, async (req, res) => {
         _id: exam._id,
         name: exam.name,
         examDate: exam.examDate,
-        subjects: exam.subjects.filter(item => allowedSubjectIds.includes(item.subject.toString()))
+        subjects: visibleSubjects
       }
     });
 
