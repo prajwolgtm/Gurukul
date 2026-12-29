@@ -23,6 +23,7 @@ import DailyAttendance from '../models/DailyAttendance.js';
 import { getAcademicYearFromDate } from '../utils/academicYear.js';
 import profileRouter from '../routes/student-profile.routes.js';
 import teacherRouter from '../routes/teacher-management.routes.js';
+import marksRouter from '../routes/exam-marks.routes.js';
 import examRouter from '../routes/exam-management.routes.js';
 import Student from '../models/Student.js';
 import Teacher from '../models/Teacher.js';
@@ -62,7 +63,7 @@ test('a teacher profile saves the same active roster as the exam custom audience
       { _id: outside, fullName: 'Unassigned Student', status: 'active', isActive: true }
     ]);
     const app = express().use(express.json()).use('/teachers', teacherRouter).use('/exams', examRouter).use('/profiles', profileRouter)
-      .use('/reports', reportRouter).use('/dashboard', dashboardRouter).use('/attendance', attendanceRouter)
+      .use('/marks', marksRouter).use('/reports', reportRouter).use('/dashboard', dashboardRouter).use('/attendance', attendanceRouter)
       .use('/students', studentsRouter).use('/requests', requestsRouter)
       .use('/classes', classesRouter).use('/class-attendance', classAttendanceRouter).use('/subjects', subjectsRouter);
     server = await new Promise(resolve => {
@@ -125,7 +126,11 @@ test('a teacher profile saves the same active roster as the exam custom audience
     const ownExam = id(), unrelatedExam = id(), ownClass = id(), unrelatedClass = id();
     const assignedSubject = id(), otherSubject = id(), batch = id();
     await Exam.collection.insertMany([
-      { _id: ownExam, name: 'Assigned exam', selectionType: 'custom', customStudents: [fromRule], academicYear, status: 'completed' },
+      { _id: ownExam, name: 'Assigned exam', selectionType: 'custom', customStudents: [fromRule, manuallyAdded, outside], academicYear, status: 'completed',
+        subjects: [
+          { subject: assignedSubject, maxMarks: 100, teacherAccess: [{ teacher: teacherUser, permission: 'edit' }] },
+          { subject: otherSubject, maxMarks: 100, teacherAccess: [{ teacher: teacherUser, permission: 'view' }] }
+        ] },
       { _id: unrelatedExam, name: 'Unassigned exam', selectionType: 'custom', customStudents: [outside], academicYear, status: 'completed' }
     ]);
     await ExamResult.collection.insertMany([
@@ -169,6 +174,22 @@ test('a teacher profile saves the same active roster as the exam custom audience
     assert.equal(summary.data.statistics.requests.leave.total, 1);
     assert.equal(summary.data.statistics.requests.visit.total, 1);
     assert.deepEqual(summary.data.recentActivity.exams.map(exam => exam.name), ['Assigned exam']);
+    assert.deepEqual(summary.data.pendingMarks.map(item => [item.subjectId, item.students.map(student => student._id)]),
+      [[String(assignedSubject), [String(manuallyAdded)]]]);
+    const saveMark = (student, marksObtained) => call(teacherUser, 'Teacher', '/marks/subject-bulk', 'POST', {
+      examId: ownExam, subjectId: assignedSubject, marksRows: [{ student, marksObtained }]
+    });
+    const zeroMark = await saveMark(manuallyAdded, 0);
+    const savedMark = await zeroMark.json();
+    assert.equal(zeroMark.status, 200);
+    assert.equal(savedMark.results.success[0].subjectMark.marksObtained, 0);
+    const corrected = await (await saveMark(manuallyAdded, 14)).json();
+    assert.equal(corrected.results.success[0].subjectMark.marksObtained, 14);
+    const publishedMark = await (await saveMark(fromRule, 99)).json();
+    assert.equal(publishedMark.results.errors[0].error, 'Published marks are locked.');
+    const updatedDashboard = await (await call(teacherUser, 'Teacher', '/dashboard/summary?academicYear=' + academicYear)).json();
+    assert.deepEqual(updatedDashboard.data.pendingMarks, []);
+
 
     const teacherGet = async path => (await call(teacherUser, 'Teacher', path)).json();
     const classList = await teacherGet('/classes?myClasses=false&showAllYears=true');

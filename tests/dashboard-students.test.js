@@ -4,6 +4,7 @@ import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import router from '../routes/dashboard.routes.js';
 import Department from '../models/Department.js';
+import SubDepartment from '../models/SubDepartment.js';
 import Student from '../models/Student.js';
 
 test('dashboard totals and department breakdown count only active student records', async () => {
@@ -11,13 +12,17 @@ test('dashboard totals and department breakdown count only active student record
   try {
     await mongoose.connect(mongo.getUri(), { autoIndex: false });
     const id = () => new mongoose.Types.ObjectId();
-    const rigveda = id(), yajurveda = id();
+    const rigveda = id(), yajurveda = id(), shakha = id(), secondShakha = id();
     await Department.collection.insertMany([{ _id: rigveda, name: 'Rigveda' }, { _id: yajurveda, name: 'Yajurveda' }]);
+    await SubDepartment.collection.insertMany([
+      { _id: shakha, name: 'Shakala', department: rigveda },
+      { _id: secondShakha, name: 'Bashkala', department: rigveda }
+    ]);
     await Student.collection.insertMany([
-      { department: rigveda, status: 'active', isActive: true },
+      { department: rigveda, subDepartments: [shakha, shakha, secondShakha], status: 'active', isActive: true },
       { department: yajurveda, status: 'active', isActive: true },
       { status: 'active', isActive: true },
-      { department: rigveda, status: 'leftout', isActive: true },
+      { department: rigveda, subDepartments: [shakha], status: 'leftout', isActive: true },
       { department: yajurveda, status: 'graduated', isActive: true },
       { department: yajurveda, status: 'transferred', isActive: true },
       { department: rigveda, status: 'active', isActive: false },
@@ -37,6 +42,9 @@ test('dashboard totals and department breakdown count only active student record
     assert.equal(students.active, 3);
     assert.deepEqual(Object.fromEntries(students.byDepartment.map(row => [row.department || 'Unassigned', row.count])),
       { Rigveda: 1, Yajurveda: 1, Unassigned: 1 });
+    assert.deepEqual(students.byDepartment.find(row => row.department === 'Rigveda').shakhas.map(row => [row.name, row.count]),
+      [['Bashkala', 1], ['Shakala', 1]]);
+    assert.deepEqual(students.byDepartment.find(row => row.department === 'Yajurveda').shakhas, [{ id: null, name: undefined, count: 1 }]);
     await Student.collection.updateMany({ status: 'active' }, { $set: { isActive: false } });
     const none = await summary();
     assert.equal(none.active, 0);

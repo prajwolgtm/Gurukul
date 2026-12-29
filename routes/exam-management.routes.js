@@ -960,12 +960,14 @@ router.delete('/:id', auth, async (req, res) => {
       });
     }
 
-    // Cannot delete if exam has results
-    const resultsCount = await ExamResult.countDocuments({ exam: req.params.id });
-    if (resultsCount > 0) {
+    const [hasResults, hasMarks] = await Promise.all([
+      ExamResult.exists({ exam: exam._id }),
+      ExamMarks.exists({ exam: exam._id })
+    ]);
+    if (hasResults || hasMarks) {
       return res.status(400).json({
         success: false,
-        message: 'Cannot delete exam with existing results'
+        message: 'Cannot delete an exam with saved marks or results'
       });
     }
 

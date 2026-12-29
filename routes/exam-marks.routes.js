@@ -2,6 +2,7 @@ import express from 'express';
 import mongoose from 'mongoose';
 import ExamMarks from '../models/ExamMarks.js';
 import Exam from '../models/Exam.js';
+import ExamResult from '../models/ExamResult.js';
 import Student from '../models/Student.js';
 import Subject from '../models/Subject.js';
 import { auth } from '../middleware/auth.js';
@@ -508,6 +509,10 @@ router.post('/subject-bulk', auth, async (req, res) => {
       });
     }
 
+    if (exam.resultsPublished || exam.isDeleted) {
+      return res.status(409).json({ success: false, message: 'Marks are locked for this exam.' });
+    }
+
     const examSubject = exam.subjects.find(s => (s.subject._id || s.subject).toString() === subjectId.toString());
     if (!examSubject) {
       return res.status(400).json({
@@ -538,11 +543,21 @@ router.post('/subject-bulk', auth, async (req, res) => {
         return res.status(403).json({ success: false, message: 'You can only enter marks for students assigned to you.' });
       }
     }
+    const publishedStudents = new Set((await ExamResult.distinct('student', {
+      exam: exam._id, student: { $in: activeRows.map(row => row.student) }, isDeleted: { $ne: true },
+      $or: [{ isPublished: true }, { 'result.isPublished': true }]
+    })).map(String));
     const results = { success: [], errors: [], total: activeRows.length };
 
     for (let i = 0; i < activeRows.length; i++) {
       const row = activeRows[i];
       try {
+        const hasMark = value => value !== '' && value !== null && value !== undefined;
+        if (row.isPresent !== false && examSubject.useDivisions &&
+          !(examSubject.divisions || []).every((_, index) => hasMark(row.divisionMarks?.[index]?.marksObtained))) {
+          results.errors.push({ row: i + 1, student: row.student, error: 'Enter marks for every division.' });
+          continue;
+        }
         const divisionMarks = examSubject.useDivisions
           ? (examSubject.divisions || []).map((division, index) => ({
               divisionName: division.name,
@@ -572,6 +587,17 @@ router.post('/subject-bulk', auth, async (req, res) => {
         }
 
         let examMarks = await ExamMarks.findOne({ exam: examId, student: row.student });
+        if (publishedStudents.has(String(row.student)) || examMarks?.status === 'published' || examMarks?.isPublished) {
+          results.errors.push({ row: i + 1, student: row.student, error: 'Published marks are locked.' });
+          continue;
+        }
+        if (examMarks) {
+          // Do not overwrite changes from another marks-entry session or a concurrent publication.
+          examMarks.$where = {
+            updatedAt: examMarks.$isDefault('updatedAt') ? null : examMarks.updatedAt ?? null,
+            status: { $ne: 'published' }
+          };
+        }
         const initializedSubjectMarks = [{
           subject: subjectId,
           marksObtained,
@@ -632,13 +658,18 @@ router.post('/subject-bulk', auth, async (req, res) => {
         results.success.push({
           row: i + 1,
           student: row.student,
-          marksObtained
+          marksObtained,
+          marksId: examMarks._id,
+          subjectMark: examMarks.subjectMarks.find(mark => String(mark.subject) === String(subjectId)),
+          overallPercentage: examMarks.overallPercentage,
+          isPassed: examMarks.isPassed
         });
       } catch (error) {
         results.errors.push({
           row: i + 1,
           student: row.student,
-          error: error.message
+          error: error.name === 'DocumentNotFoundError' || error.name === 'VersionError' || error.code === 11000
+            ? 'Marks changed in another session. Retry saving.' : error.message
         });
       }
     }

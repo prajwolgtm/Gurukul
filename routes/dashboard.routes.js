@@ -5,6 +5,7 @@ import { ROLES } from '../utils/roles.js';
 import { getCurrentAcademicYear, getAcademicYearFromDate } from '../utils/academicYear.js';
 import Exam from '../models/Exam.js';
 import ExamResult from '../models/ExamResult.js';
+import ExamMarks from '../models/ExamMarks.js';
 import Student from '../models/Student.js';
 import User from '../models/User.js';
 import SubjectClass from '../models/SubjectClass.js';
@@ -18,9 +19,47 @@ import { assignedClassFilter, teacherStudentIds } from '../utils/teacherStudentS
 
 import { buildExamStudentQuery } from '../utils/studentAudience.js';
 import { loadReportEntries } from '../utils/resultReportData.js';
-import { buildResultReport, resultPublicationDate } from '../utils/resultReport.js';
+import { buildResultReport, isResultPublished, referenceId, resultPublicationDate } from '../utils/resultReport.js';
 
 const router = express.Router();
+
+async function getPendingMarks(exams, roster, teacherId) {
+  const entries = await Promise.all(exams.filter(exam =>
+    !exam.resultsPublished && ['scheduled', 'ongoing', 'completed'].includes(exam.status)
+  ).map(async exam => {
+    const editable = exam.subjects.filter(subject => subject.subject && subject.teacherAccess.some(link =>
+      referenceId(link.teacher) === String(teacherId) && link.permission === 'edit'
+    ));
+    if (!editable.length) return [];
+    const students = await Student.find({ $and: [roster, buildExamStudentQuery(exam)] })
+      .select('fullName admissionNo').sort({ fullName: 1 }).lean();
+    const query = { exam: exam._id, student: { $in: students.map(student => student._id) } };
+    const [marks, results] = await Promise.all([
+      ExamMarks.find(query).lean(),
+      ExamResult.find({ ...query, isDeleted: { $ne: true } }).select('student isPublished result.isPublished').lean()
+    ]);
+    const published = new Set(results.filter(entry => isResultPublished(exam, entry)).map(entry => String(entry.student)));
+    const marksByStudent = new Map(marks.map(entry => [String(entry.student), entry]));
+    return editable.map(config => {
+      const subjectId = referenceId(config.subject);
+      const pending = students.filter(student => {
+        if (published.has(String(student._id))) return false;
+        const entry = marksByStudent.get(String(student._id));
+        if (!entry) return true;
+        if (isResultPublished(exam, entry)) return false;
+        const mark = entry.subjectMarks.find(row => referenceId(row.subject) === subjectId);
+        if (!mark) return true;
+        return buildResultReport({ subjects: [config] }, { subjectMarks: [mark] }).rows[0].status === 'Pending';
+      });
+      return {
+        examId: exam._id, examName: exam.name, subjectId,
+        subjectName: config.subject?.name || config.subjectName || 'Subject',
+        students: pending
+      };
+    }).filter(entry => entry.students.length);
+  }));
+  return entries.flat();
+}
 
 // @route   GET /api/dashboard/summary
 // @desc    Get comprehensive dashboard summary filtered by academic year
@@ -46,7 +85,9 @@ router.get('/summary', auth, async (req, res) => {
     // Build base query for exams
     // Exam model has academicYear as direct field (not in academicInfo)
     // Also check if examDate falls within the academic year if academicYear is missing
-    const allExams = await Exam.find(teacher ? { isDeleted: { $ne: true } } : {});
+    const examQuery = Exam.find(teacher ? { isDeleted: { $ne: true } } : {});
+    if (teacher) examQuery.populate('subjects.subject', 'name');
+    const allExams = await examQuery;
     
     // Filter exams by academic year (either from academicYear field or derived from examDate)
     let exams = allExams.filter(exam => {
@@ -77,16 +118,40 @@ router.get('/summary', auth, async (req, res) => {
       draft: exams.filter(e => e.status === 'draft').length
     };
 
-    const [studentsByDept, graduatedStudents] = await Promise.all([
+    const activeRoster = { ...roster, isActive: true, status: 'active' };
+    const [studentsByDept, graduatedStudents, branchCounts, pendingMarks] = await Promise.all([
       Student.aggregate([
-        { $match: { ...roster, isActive: true, status: 'active' } },
+        { $match: activeRoster },
         { $group: { _id: { $ifNull: ['$department', null] }, count: { $sum: 1 } } },
         { $lookup: { from: 'departments', localField: '_id', foreignField: '_id', as: 'deptInfo' } },
         { $unwind: { path: '$deptInfo', preserveNullAndEmptyArrays: true } },
         { $project: { department: '$deptInfo.name', count: 1 } }
       ]),
-      Student.countDocuments({ ...roster, status: 'graduated' })
+      Student.countDocuments({ ...roster, status: 'graduated' }),
+      Student.aggregate([
+        { $match: activeRoster },
+        { $project: {
+          department: { $ifNull: ['$department', null] },
+          branches: { $setUnion: [{ $ifNull: ['$subDepartments', []] }, []] }
+        } },
+        { $unwind: { path: '$branches', preserveNullAndEmptyArrays: true } },
+        { $group: { _id: { department: '$department', branch: { $ifNull: ['$branches', null] } }, count: { $sum: 1 } } },
+        { $lookup: { from: 'subdepartments', localField: '_id.branch', foreignField: '_id', as: 'info' } },
+        { $project: { count: 1, name: { $arrayElemAt: ['$info.name', 0] } } },
+        { $sort: { count: -1, name: 1 } }
+      ]),
+      teacher ? getPendingMarks(exams, roster, userId) : []
     ]);
+    const branchesByDepartment = new Map();
+    for (const branch of branchCounts) {
+      const key = String(branch._id.department);
+      const branches = branchesByDepartment.get(key) || [];
+      branches.push({ id: branch._id.branch, name: branch.name, count: branch.count });
+      branchesByDepartment.set(key, branches);
+    }
+    for (const department of studentsByDept) {
+      department.shakhas = branchesByDepartment.get(String(department._id)) || [];
+    }
     const activeStudents = studentsByDept.reduce((total, row) => total + row.count, 0);
     const totalStudents = teacher ? await Student.countDocuments(roster) : activeStudents + graduatedStudents;
 
@@ -293,6 +358,7 @@ router.get('/summary', auth, async (req, res) => {
 
     const dashboard = {
       academicYear: selectedYear,
+      ...(teacher && { pendingMarks }),
       statistics: {
         exams: examStats,
         students: {
