@@ -1,3 +1,4 @@
+import AttendanceSession from '../models/AttendanceSession.js';
 import DailyAttendance from '../models/DailyAttendance.js';
 import LeaveRequest from '../models/LeaveRequest.js';
 import Student from '../models/Student.js';
@@ -49,7 +50,7 @@ export async function loadTodayAttendance(now = new Date(), studentIds = null) {
   const { date, start, end } = attendanceDay(now);
   const studentScope = studentIds ? { _id: { $in: studentIds } } : {};
   const recordScope = studentIds ? { student: { $in: studentIds } } : {};
-  const [students, today, priorSick, approved] = await Promise.all([
+  const [students, today, priorSick, approved, sessions] = await Promise.all([
     Student.find({ ...activeStudent, ...studentScope }).select('fullName admissionNo attendanceWellness').sort({ fullName: 1, _id: 1 }).lean(),
     DailyAttendance.find({ ...validAttendance, ...recordScope, attendanceDate: { $gte: start, $lt: end } })
       .select('student attendanceDate sessions lastSickMarkedAt').lean(),
@@ -58,7 +59,8 @@ export async function loadTodayAttendance(now = new Date(), studentIds = null) {
       { $group: { _id: '$student', lastSickMarkedAt: { $max: '$lastSickMarkedAt' } } }
     ]),
     LeaveRequest.find({ ...recordScope, status: 'approved', startDate: { $lt: end }, endDate: { $gte: start } })
-      .select('student startDate endDate').lean()
+      .select('student startDate endDate').lean(),
+    AttendanceSession.getInOrder().select('sessionKey').lean()
   ]);
   const sickByStudent = new Map(priorSick.map(row => [String(row._id), row.lastSickMarkedAt]));
   const leaveByStudent = new Map(approved.map(row => [String(row.student), row]));
@@ -84,5 +86,5 @@ export async function loadTodayAttendance(now = new Date(), studentIds = null) {
     if (isUnresolvedSick(student, sickMark)) lists.sick.push({ ...identity, markedSickAt: sickMark });
     if (absentSessions.length) lists.absent.push({ ...identity, sessions: absentSessions });
   }
-  return { date, hasAttendance: today.length > 0, lists };
+  return { date, hasAttendance: today.length > 0, lists, sessionOrder: sessions.map(session => session.sessionKey) };
 }

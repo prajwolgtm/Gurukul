@@ -66,6 +66,7 @@ test('attendance categories show unique students and sick marks persist until pr
     assert.equal(today.lists.leave[0].id, String(leave));
     assert.equal(today.lists.sick[0].id, String(sick));
     assert.equal(today.lists.absent.length, 1);
+    assert.deepEqual(today.sessionOrder.slice(0, 3), ['prayer_morning', 'sandhya', 'yoga']);
     assert.equal(today.lists.absent[0].sessions.length, 2);
     assert.equal((await loadTodayAttendance(nextDay)).lists.sick.length, 1);
     assert.equal((await loadTodayAttendance(nextDay)).lists.absent.length, 0);
