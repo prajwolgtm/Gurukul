@@ -9,6 +9,8 @@ import profile from '../routes/student-profile.routes.js';
 import DailyAttendance from '../models/DailyAttendance.js';
 import LeaveRequest from '../models/LeaveRequest.js';
 import Student from '../models/Student.js';
+import Department from '../models/Department.js';
+import SubDepartment from '../models/SubDepartment.js';
 import User from '../models/User.js';
 import { attendanceDay, loadTodayAttendance } from '../utils/todayAttendance.js';
 
@@ -25,8 +27,11 @@ test('attendance categories show unique students and sick marks persist until pr
       { _id: admin, role: 'Admin', fullName: 'Example Admin', email: 'admin@example.test' },
       { _id: teacher, role: 'Teacher', fullName: 'Example Teacher', email: 'teacher@example.test' }
     ]);
+    const department = id(), shakha = id();
+    await Department.collection.insertOne({ _id: department, name: 'Rigveda', code: 'RV' });
+    await SubDepartment.collection.insertOne({ _id: shakha, department, name: 'Shaakal', code: 'SHA' });
     await Student.collection.insertMany([sick, absent, leave].map((_id, index) => ({
-      _id, fullName: 'Example ' + index, admissionNo: String(index + 1), status: 'active', isActive: true
+      _id, fullName: 'Example ' + index, admissionNo: String(index + 1), department, subDepartments: [shakha], status: 'active', isActive: true
     })));
     const { date } = attendanceDay();
     const nextDay = new Date(Date.now() + 86400000);
@@ -48,6 +53,14 @@ test('attendance categories show unique students and sick marks persist until pr
     assert.equal((await mark(sick, 'Present')).status, 200);
     assert.equal((await mark(absent, 'Absent')).status, 200);
     assert.equal((await mark(absent, 'Absent', 'yoga')).status, 200);
+
+    const register = (await call('/attendance/daily/' + date)).body.data.attendanceRecords;
+    for (const studentId of [absent, leave]) {
+      const row = register.find(record => record.student._id === String(studentId));
+      assert.equal(row.student.department.name, 'Rigveda');
+      assert.equal(row.student.subDepartments[0].name, 'Shaakal');
+    }
+    assert.equal(register.find(record => record.student._id === String(leave))._id, null);
 
     const today = (await call('/attendance/today-status')).body.data;
     assert.equal(today.lists.leave[0].id, String(leave));

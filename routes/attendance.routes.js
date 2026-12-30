@@ -487,7 +487,10 @@ router.get('/daily/:date', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.CARE
     const activeStudents = await Student.find({
       isActive: true,
       status: { $eq: 'active' }  // Explicitly check for exact match, excluding null/undefined
-    }).select('_id fullName admissionNo status').lean();
+    }).select('_id fullName admissionNo status department subDepartments')
+      .populate('department', 'name')
+      .populate('subDepartments', 'name')
+      .lean();
     
     // Double-check: filter out any that don't have status exactly 'active'
     const verifiedActiveStudents = activeStudents.filter(s => s.status === 'active');
@@ -528,25 +531,24 @@ router.get('/daily/:date', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.CARE
     // If a student has attendance, use it; otherwise create an empty record structure
     const mergedAttendanceRecords = finalActiveStudents.map(student => {
       const existingAttendance = attendanceMap.get(student._id.toString());
+      const studentSummary = {
+        _id: student._id,
+        fullName: student.fullName,
+        admissionNo: student.admissionNo,
+        department: student.department,
+        subDepartments: student.subDepartments
+      };
       if (existingAttendance) {
         return {
           ...existingAttendance,
-          student: {
-            _id: student._id,
-            fullName: student.fullName,
-            admissionNo: student.admissionNo
-          }
+          student: studentSummary
         };
       } else {
         // Student doesn't have attendance record yet - return structure for frontend
         return {
           _id: null,
           attendanceDate: attendanceDate,
-          student: {
-            _id: student._id,
-            fullName: student.fullName,
-            admissionNo: student.admissionNo
-          },
+          student: studentSummary,
           sessions: {},
           statistics: {
             totalSessions: 14,
