@@ -89,7 +89,10 @@ test('staff can request for parents without bypassing scope, approval or parent 
     const gateView = await call('Security', `/verify-qr/${approved.requestId}`);
     assert.equal(gateView.status, 200, JSON.stringify(gateView.body));
     assert.equal(gateView.body.request.parent.name, 'Actual Parent');
+    assert.equal(gateView.body.summary.approvals.request.name, 'Coordinator');
     const pickup = await call('Security', '/verify-qr', { qrData: approved.qrPass.qrData, action: 'entry' });
+    assert.equal(pickup.body.gateDecision.action, 'parent_pickup_entry');
+    assert.equal(pickup.body.request.approvals.studentExit, null);
     assert.equal(pickup.status, 200, JSON.stringify(pickup.body));
     for (const role of ['Admin', 'Principal', 'Coordinator', 'Office Staff']) {
       assert.ok(await Notification.exists({ subjectId: approved._id, recipient: actors[role], action: 'gate_entered' }));
@@ -129,7 +132,16 @@ test('staff can request for parents without bypassing scope, approval or parent 
     const detailedId = detailedResult.body.visitRequest._id;
     const detailedApproval = await call('Coordinator', `/visit/${detailedId}/review`, { action: 'approve', comments: 'Approved with outing pass required' }, coordinator, 'PUT');
     assert.equal(detailedApproval.status, 200, JSON.stringify(detailedApproval.body));
-    await VisitRequest.updateOne({_id:detailedId}, {$set:{'qrPass.entryTime':new Date(),'gateActors.entry':admin}});
+    await VisitRequest.updateOne({ _id: detailedId }, { $set: {
+      approvedDate: new Date(), approvedStartTime: '00:00', approvedEndTime: '23:59'
+    } });
+    const visitPass = (await VisitRequest.findById(detailedId)).qrPass.qrData;
+    const visitorEntry = await call('Security', '/verify-qr', { qrData: visitPass, action: 'entry' });
+    assert.equal(visitorEntry.status, 200, JSON.stringify(visitorEntry.body));
+    assert.equal(visitorEntry.body.gateDecision.action, 'visitor_entry');
+    assert.equal(visitorEntry.body.request.visitDetails.numberOfVisitors, 2);
+    assert.deepEqual(visitorEntry.body.request.visitDetails.visitors.map(visitor => visitor.name), ['Parent One', 'Parent Two']);
+    assert.equal(visitorEntry.body.request.approvals.request.note, 'Approved with outing pass required');
     const outingApproval = await call('Coordinator', `/gate/visit/${detailedId}/approve-child-exit`, {
       expectedDropDate: '2099-01-01', expectedDropTime: '12:00', notes: 'Return before lunch'
     }, coordinator, 'PUT');
@@ -138,18 +150,29 @@ test('staff can request for parents without bypassing scope, approval or parent 
     assert.equal(outing.reviewComments, 'Approved with outing pass required');
     assert.ok(outing.qrPass.childExitPass.qrData);
     assert.ok(outing.qrPass.childReturnPass.qrData);
-    assert.equal((await call('Security', '/verify-qr', { qrData: outing.qrPass.childExitPass.qrData, action: 'entry' })).status, 200);
-    assert.equal((await call('Security', '/verify-qr', { qrData: outing.qrPass.childReturnPass.qrData, action: 'entry' })).status, 200);
+    const studentExit = await call('Security', '/verify-qr', { qrData: outing.qrPass.childExitPass.qrData, action: 'entry' });
+    assert.equal(studentExit.status, 200);
+    assert.equal(studentExit.body.gateDecision.action, 'student_exit');
+    assert.equal(studentExit.body.request.approvals.studentExit.note, 'Return before lunch');
+    const visitorStillInside = await call('Security', '/verify-qr', { qrData: visitPass, action: 'entry' });
+    assert.equal(visitorStillInside.body.gateDecision.action, 'visitor_already_inside');
+    assert.equal(visitorStillInside.body.gateDecision.canRecordVisitorExit, false);
+    const studentReturn = await call('Security', '/verify-qr', { qrData: outing.qrPass.childReturnPass.qrData, action: 'entry' });
+    assert.equal(studentReturn.status, 200);
+    assert.equal(studentReturn.body.gateDecision.action, 'student_return');
+    assert.equal(studentReturn.body.gateDecision.canRecordVisitorExit, false);
     const history = await call('Security','/gate/history?period=day');
     assert.equal(history.status,200,JSON.stringify(history.body));
     const recorded = history.body.data.find(r=>r.id===detailedId);
     assert.equal(recorded.visitors.length,2);
-    assert.equal(recorded.gateActors.entry.fullName,'Admin');
+    assert.equal(recorded.gateActors.entry.fullName, 'Security');
     assert.ok(history.body.lastVisit);
     assert.equal((await call('Parent','/gate/history',undefined,otherParent)).body.total,0);
     assert.ok((await call('Parent','/gate/history',undefined,parent)).body.data.some(r=>r.id===detailedId));
     assert.equal((await call('Teacher','/gate/history')).status,403);
-    assert.equal((await call('Security', `/gate/visit/${detailedId}/checkout`, {}, actors.Security, 'PUT')).status, 200);
+    const visitorExit = await call('Security', '/verify-qr', { qrData: visitPass, action: 'exit' });
+    assert.equal(visitorExit.status, 200);
+    assert.equal(visitorExit.body.gateDecision.action, 'visitor_exit');
     const completed = await call('Parent', '/visit?status=completed', undefined, parent);
     const completedVisit = completed.body.data.find(item => item.id === detailedId);
     assert.equal(completedVisit.status, 'completed');
@@ -185,6 +208,7 @@ test('staff can request for parents without bypassing scope, approval or parent 
     const blocked = await call('Security', '/verify-qr', { qrData: overdue });
     assert.equal(blocked.status, 410, JSON.stringify(blocked.body));
     assert.match(blocked.body.message, /Veda Office/);
+    assert.equal(blocked.body.gateDecision.action, 'student_return_blocked');
     assert.equal((await call('Security', '/verify-qr', { qrData: overdue })).status, 410);
     assert.equal((await LeaveRequest.findById(ownRequest._id)).qrPass.childReturnTime, null);
     const reissue = `/gate/leave/${ownRequest._id}/reissue-return`;
@@ -200,7 +224,10 @@ test('staff can request for parents without bypassing scope, approval or parent 
     assert.equal((await call('Security', '/verify-qr', { qrData: overdue })).status, 404);
     const [lateA, lateB] = await Promise.all([0, 1].map(() => call('Security', '/verify-qr', { qrData: replacement })));
     assert.equal([lateA, lateB].filter(row => row.status === 200).length, 1);
-    assert.equal([lateA, lateB].find(row => row.status === 200).body.request.redAlert, true);
+    const lateReturn = [lateA, lateB].find(row => row.status === 200).body;
+    assert.equal(lateReturn.request.redAlert, true);
+    assert.equal(lateReturn.gateDecision.action, 'student_return');
+    assert.equal(lateReturn.request.approvals.lateReturn.name, 'Office Staff');
     const recordedReturn = await LeaveRequest.findById(ownRequest._id);
     assert.equal(String(recordedReturn.qrPass.returnOverrideBy), String(actors['Office Staff']));
     assert.equal(String(recordedReturn.gateActors.childReturn), String(actors.Security));
