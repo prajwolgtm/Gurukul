@@ -1,4 +1,5 @@
 import PDFDocument from 'pdfkit';
+import { attendanceLegend, reportTotals, sessionCode } from './dailyAttendanceExport.js';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -500,142 +501,146 @@ export const generateCompleteExamReport = async (exam, results, outputPath) => {
  * Generate Daily Attendance Report PDF
  * Shows all students' attendance for a specific date with all sessions
  */
-export const generateDailyAttendanceReport = async (attendanceData, outputPath) => {
-  return new Promise((resolve, reject) => {
-    try {
-      const doc = new PDFDocument({ margin: 50, size: 'A4', layout: 'landscape' });
-      const stream = fs.createWriteStream(outputPath);
-      doc.pipe(stream);
-
-      // Header
-      addOfficialLogo(doc);
-      doc.fontSize(20).font('Helvetica-Bold')
-        .text('VEDA AGAMA SAMSKRUTHA MAHA PATASHALA', { align: 'center' });
-      doc.moveDown(0.5);
-      doc.fontSize(16).font('Helvetica')
-        .text('VED VIGNAN MAHA VIDYA PEETH', { align: 'center' });
-      doc.moveDown(0.5);
-      doc.fontSize(12).font('Helvetica')
-        .text('Sri Sri Gurukul, 21st K.M. Kanakpura Road, Udayapura, Bengaluru - 560082', { align: 'center' });
-      doc.moveDown(1);
-
-      // Report Title
-      doc.fontSize(14).font('Helvetica-Bold')
-        .text('DAILY ATTENDANCE REPORT', { align: 'center' });
-      doc.moveDown(0.5);
-      doc.fontSize(11).font('Helvetica');
-      const dateInfoY = doc.y;
-      const reportDate = new Date(attendanceData.date);
-      doc.text(`Date: ${reportDate.toLocaleDateString('en-IN', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}`, 50, dateInfoY);
-      doc.text(`Total Students: ${attendanceData.totalStudents || 0}`, 400, dateInfoY);
-      doc.moveDown(1);
-
-      const sessions = attendanceData.sessions || [];
-      const records = attendanceData.attendanceRecords || [];
-
-      // Table Header
-      const tableTop = doc.y;
-      const rowHeight = 20;
-      const colWidths = [30, 80, 120, ...sessions.map(() => 40), 50, 50, 50, 50, 50, 60];
-      const headers = ['S.No', 'Adm No', 'Student Name', ...sessions.map(s => s.name.substring(0, 8)), 'P', 'A', 'S', 'L', '%', 'Status'];
-
-      doc.fontSize(7).font('Helvetica-Bold');
-      let x = 50;
-      headers.forEach((header, i) => {
-        doc.text(header, x, tableTop, { width: colWidths[i], align: i === 0 ? 'center' : 'left' });
-        x += colWidths[i];
-      });
-
-      // Draw header line
-      doc.moveTo(50, tableTop + 15)
-        .lineTo(750, tableTop + 15)
-        .stroke();
-
-      // Table Rows
-      doc.fontSize(6).font('Helvetica');
-      let y = tableTop + 20;
-      
-      records.forEach((record, index) => {
-        if (y > 500) {
-          doc.addPage();
-          y = 50;
-          // Redraw header on new page
-          let headerX = 50;
-          headers.forEach((header, i) => {
-            doc.fontSize(7).font('Helvetica-Bold');
-            doc.text(header, headerX, y - 20, { width: colWidths[i], align: i === 0 ? 'center' : 'left' });
-            headerX += colWidths[i];
-          });
-          doc.moveTo(50, y - 5)
-            .lineTo(750, y - 5)
-            .stroke();
-          doc.fontSize(6).font('Helvetica');
-        }
-
-        const student = record.student || {};
-        x = 50;
-        
-        // S.No
-        doc.text(String(index + 1), x, y, { width: colWidths[0], align: 'center' });
-        x += colWidths[0];
-        
-        // Admission No
-        doc.text(student.admissionNo || 'N/A', x, y, { width: colWidths[1], align: 'left' });
-        x += colWidths[1];
-        
-        // Student Name
-        doc.text((student.fullName || 'Unknown').substring(0, 15), x, y, { width: colWidths[2], align: 'left' });
-        x += colWidths[2];
-        
-        // Session statuses
-        sessions.forEach((session) => {
-          const status = record.sessions?.[session.key]?.status || 'Present';
-          const statusColor = status === 'Present' ? '#28a745' : status === 'Absent' ? '#dc3545' : status === 'Sick' ? '#ffc107' : '#17a2b8';
-          doc.fillColor(statusColor);
-          doc.text(status.substring(0, 1), x, y, { width: colWidths[3], align: 'center' });
-          doc.fillColor('black');
-          x += colWidths[3];
-        });
-        
-        // Statistics
-        const stats = record.statistics || {};
-        doc.text(String(stats.presentCount || 0), x, y, { width: colWidths[3 + sessions.length], align: 'center' });
-        x += colWidths[3 + sessions.length];
-        doc.text(String(stats.absentCount || 0), x, y, { width: colWidths[4 + sessions.length], align: 'center' });
-        x += colWidths[4 + sessions.length];
-        doc.text(String(stats.sickCount || 0), x, y, { width: colWidths[5 + sessions.length], align: 'center' });
-        x += colWidths[5 + sessions.length];
-        doc.text(String(stats.leaveCount || 0), x, y, { width: colWidths[6 + sessions.length], align: 'center' });
-        x += colWidths[6 + sessions.length];
-        doc.text(`${(stats.attendancePercentage || 0).toFixed(1)}%`, x, y, { width: colWidths[7 + sessions.length], align: 'center' });
-        x += colWidths[7 + sessions.length];
-        doc.text(record.overallStatus || 'N/A', x, y, { width: colWidths[8 + sessions.length], align: 'center' });
-        
-        y += rowHeight;
-      });
-
-      // Summary at the end
-      doc.moveDown(1);
-      const summaryY = doc.y;
-      doc.fontSize(10).font('Helvetica-Bold').text('Summary:', 50, summaryY);
-      doc.moveDown(0.5);
-      doc.fontSize(9).font('Helvetica');
-      const avgAttendance = records.length > 0
-        ? records.reduce((sum, r) => sum + (r.statistics?.attendancePercentage || 0), 0) / records.length
-        : 0;
-      doc.text(`Average Attendance: ${avgAttendance.toFixed(1)}%`, 50, doc.y);
-      doc.text(`Total Students: ${records.length}`, 50, doc.y + 15);
-      
-      const presentCount = records.reduce((sum, r) => sum + (r.statistics?.presentCount || 0), 0);
-      const absentCount = records.reduce((sum, r) => sum + (r.statistics?.absentCount || 0), 0);
-      doc.text(`Total Present Sessions: ${presentCount}`, 50, doc.y + 30);
-      doc.text(`Total Absent Sessions: ${absentCount}`, 50, doc.y + 45);
-
-      doc.end();
-      stream.on('finish', () => resolve(outputPath));
-      stream.on('error', reject);
-    } catch (error) {
-      reject(error);
-    }
-  });
+const attendanceSessionLabels = {
+  prayer_morning: 'AM\nprayer', sandhya: 'Sandhya', yoga: 'Yoga', service: 'Seva',
+  breakfast: 'Breakfast', morning_class: 'AM\nclass', midday_prayer: 'Midday\nprayer',
+  lunch: 'Lunch', afternoon_class: 'PM\nclass', evening_prayer: 'Evening\nprayer',
+  evening_study: 'Evening\nstudy', dinner: 'Dinner', night_prayer: 'Night\nprayer', bedtime: 'Bedtime'
 };
+
+const reportDateLabel = date => new Intl.DateTimeFormat('en-IN', {
+  dateStyle: 'long', timeZone: 'Asia/Kolkata'
+}).format(new Date(date));
+
+export function generateDailyAttendanceReport(report, output) {
+  const margin = 24;
+  const doc = new PDFDocument({
+    autoFirstPage: false, size: 'A4', layout: 'landscape', margin,
+    info: { Title: 'Gurukul Daily Attendance Report', Author: 'Sri Sri Gurukul' }
+  });
+  doc.on('error', error => output.destroy(error));
+  doc.pipe(output);
+
+  const range = report.startDate === report.endDate
+    ? reportDateLabel(report.startDate)
+    : `${reportDateLabel(report.startDate)} to ${reportDateLabel(report.endDate)}`;
+  const ink = '#142b26', muted = '#455954', green = '#145749', border = '#dde7e0';
+  const colors = { A: '#a22626', S: '#92550d', L: '#18547a', P: '#26493e', '-': '#687a73' };
+  let page = 0;
+  let width;
+
+  function line(text, x, y, lineWidth, { size = 8, color = ink, bold = false, align = 'left' } = {}) {
+    doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(size).fillColor(color)
+      .text(String(text), x, y, { width: lineWidth, align, lineBreak: false });
+  }
+
+  function drawPage(date, count, part, summary) {
+    doc.addPage();
+    page++;
+    width = doc.page.width - margin * 2;
+    if (fs.existsSync(officialLogoPath)) doc.image(officialLogoPath, margin + 3, 24, { fit: [35, 36] });
+    line('VEDA AGAMA SAMSKRUTHA MAHA PATASHALA', margin, 26, width, { size: 12, bold: true, align: 'center' });
+    line('VED VIGNAN MAHA VIDYA PEETH | Sri Sri Gurukul, Bengaluru', margin, 43, width, { size: 8, color: muted, align: 'center' });
+    line('DAILY ATTENDANCE REPORT', margin, 59, width, { size: 14, color: green, bold: true, align: 'center' });
+    doc.moveTo(margin, 79).lineTo(margin + width, 79).strokeColor(border).stroke();
+
+    line(date ? reportDateLabel(date) : range, margin, 90, width, { size: 11, bold: true });
+    if (date) line(`${count} student records${part ? ' | ' + part : ''}`, margin, 91, width, { align: 'right' });
+    line(attendanceLegend, margin, 107, width, { size: 7, color: muted });
+    if (summary) {
+      line(summary, margin, 107, width, { size: 7, color: muted, align: 'right' });
+    }
+
+    const footY = doc.page.height - 34;
+    doc.moveTo(margin, footY - 6).lineTo(margin + width, footY - 6).strokeColor(border).stroke();
+    line(`Report period: ${range} | ${report.days.length} day(s) shown | IST`, margin, footY, width, { size: 7, color: muted });
+    line(`Page ${page}`, margin, footY, width, { size: 7, color: muted, align: 'right' });
+  }
+
+  function drawTable(day, sessions, part, summary) {
+    drawPage(day.date, day.rows.length, part, summary);
+    const fixed = [21, 54, 135], totals = [17, 17, 17, 17, 34, 46];
+    const headerSize = 6.8, rowSize = 8.2;
+    doc.font('Helvetica-Bold').fontSize(headerSize);
+    const labels = sessions.map(session => attendanceSessionLabels[session.key] || session.name);
+    const available = width - [...fixed, ...totals].reduce((sum, n) => sum + n, 0);
+    const needs = labels.map(label => Math.min(42, Math.max(25,
+      ...label.split(/\s+/).map(word => doc.widthOfString(word) + 8))));
+    const needed = needs.reduce((sum, n) => sum + n, 0);
+    const sessionWidths = needs.map(column => needed <= available
+      ? column + (available - needed) / needs.length : column * available / needed);
+    if (!sessions.length) fixed[2] += available;
+    const widths = [...fixed, ...sessionWidths, ...totals];
+    const headers = ['No.', 'Admission no.', 'Student name', ...labels, 'P', 'A', 'S', 'L', '%', 'Status'];
+    const align = index => index === 1 || index === 2 ? 'left' : 'center';
+    const headerTop = 122;
+    const tableBottom = doc.page.height - 46;
+    const cellInset = index => align(index) === 'center' ? 2 : 4;
+
+    const measure = (text, index, inset) => doc.heightOfString(String(text), { width: widths[index] - inset * 2, lineGap: 0 });
+    const place = (values, y, height, isHeader) => {
+      let x = margin;
+      values.forEach((value, index) => {
+        const text = String(value);
+        const inset = isHeader ? 2 : cellInset(index);
+        const textHeight = measure(text, index, inset);
+        doc.fillColor(isHeader ? '#ffffff' : (index >= 3 && index < 3 + sessions.length ? colors[text] || ink : ink))
+          .text(text, x + inset, y + (height - textHeight) / 2, {
+            width: widths[index] - inset * 2, align: align(index), lineGap: 0
+          });
+        x += widths[index];
+      });
+    };
+    const drawHeader = () => {
+      doc.font('Helvetica-Bold').fontSize(headerSize);
+      const height = Math.max(25, ...headers.map((text, index) => measure(text, index, 2) + 10));
+      doc.rect(margin, headerTop, width, height).fill(green);
+      place(headers, headerTop, height, true);
+      return headerTop + height;
+    };
+
+    let y = drawHeader();
+    day.rows.forEach((record, index) => {
+      const stats = reportTotals(record, report.sessions);
+      const values = [index + 1, record.student?.admissionNo || '-', record.student?.fullName || 'Unknown student',
+        ...sessions.map(session => sessionCode(record, session.key)),
+        stats.P, stats.A, stats.S, stats.L, stats.percentage === null ? '-' : (stats.percentage * 100).toFixed(1), stats.status];
+
+      doc.font('Helvetica').fontSize(rowSize);
+      const height = Math.max(19, ...values.map((text, column) => measure(text, column, cellInset(column)) + 7));
+      if (y + height > tableBottom) {
+        drawPage(day.date, day.rows.length, part, summary);
+        y = drawHeader();
+        doc.font('Helvetica').fontSize(rowSize);
+      }
+      if (index % 2 === 0) doc.rect(margin, y, width, height).fill('#f3f7f4');
+      place(values, y, height, false);
+      doc.moveTo(margin, y + height).lineTo(margin + width, y + height).strokeColor(border).lineWidth(0.45).stroke();
+      y += height;
+    });
+  }
+
+  if (!report.days.some(day => day.rows.length)) {
+    drawPage(null, 0);
+    line('No attendance records in this period.', margin, 140, width, { size: 10 });
+  } else {
+    // Fourteen sessions fit on one A4 landscape page at full width. Extra sessions get a second panel.
+    const panels = [];
+    for (let start = 0; start < report.sessions.length; start += 14) panels.push(report.sessions.slice(start, start + 14));
+    if (!panels.length) panels.push([]);
+    for (const day of report.days) {
+      if (!day.rows.length) continue;
+      const totals = { P: 0, A: 0, S: 0, L: 0 };
+      for (const record of day.rows) {
+        const counts = reportTotals(record, report.sessions);
+        for (const key of Object.keys(totals)) totals[key] += counts[key];
+      }
+      const marked = Object.values(totals).reduce((sum, count) => sum + count, 0);
+      const rate = marked ? (totals.P / marked * 100).toFixed(1) + '%' : '-';
+      const summary = `Attendance ${rate}  |  P ${totals.P}   A ${totals.A}   S ${totals.S}   L ${totals.L}`;
+      panels.forEach((sessions, index) => drawTable(day, sessions,
+        panels.length > 1 ? `Session panel ${index + 1}/${panels.length}` : '', summary));
+    }
+  }
+  doc.end();
+}

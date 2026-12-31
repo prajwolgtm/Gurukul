@@ -8,12 +8,7 @@ import { loadTodayAttendance } from '../utils/todayAttendance.js';
 import { ROLES } from '../utils/roles.js';
 import { generateDailyAttendanceReport } from '../utils/pdfGenerator.js';
 import XLSX from 'xlsx';
-import path from 'path';
-import fs from 'fs';
-import { fileURLToPath } from 'url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+import { attendanceExportPeriod, buildAttendanceWorkbook, loadAttendanceExport } from '../utils/dailyAttendanceExport.js';
 
 import { teacherStudentIds } from '../utils/teacherStudentScope.js';
 
@@ -715,317 +710,33 @@ router.get('/report', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.CARETAKER
   }
 });
 
-// @route   GET /api/attendance/report/daily/:date/pdf
-// @desc    Download daily attendance report as PDF (Admin/Principal/Caretaker)
-// @access  Private
-router.get('/report/daily/:date/pdf', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.CARETAKER), async (req, res) => {
+async function downloadDailyAttendance(req, res) {
+  const { date, format } = req.params;
+  const range = req.route.path.includes('/range/');
+  const period = attendanceExportPeriod(range ? req.query.startDate : date, range ? req.query.endDate : date);
+  if (!period) return res.status(400).json({ success: false, message: 'Choose valid attendance dates in order.' });
+
   try {
-    const { date } = req.params;
-    const attendanceDate = new Date(date);
-    attendanceDate.setHours(0, 0, 0, 0);
-    
-    // Get all active students (only status: 'active')
-    const activeStudents = await Student.find({
-      isActive: true,
-      status: 'active'
-    })
-      .select('_id fullName admissionNo department subDepartments')
-      .populate('department', 'name code')
-      .populate('subDepartments', 'name code')
-      .lean();
-    
-    // Get attendance records for the date
-    const attendanceRecords = await DailyAttendance.find({
-      attendanceDate: {
-        $gte: attendanceDate,
-        $lt: new Date(attendanceDate.getTime() + 24 * 60 * 60 * 1000)
-      },
-      student: { $in: activeStudents.map(s => s._id) }
-    }).populate({
-      path: 'student',
-      select: 'fullName admissionNo',
-      match: { isActive: true, status: 'active' }
-    }).lean();
-    
-    // Filter valid records
-    const validAttendanceRecords = attendanceRecords.filter(record => record.student !== null && record.student !== undefined);
-    
-    // Merge with all active students
-    const attendanceMap = new Map();
-    validAttendanceRecords.forEach(record => {
-      if (record.student && record.student._id) {
-        attendanceMap.set(record.student._id.toString(), record);
-      }
-    });
-    
-    const mergedAttendanceRecords = activeStudents.map(student => {
-      const existingAttendance = attendanceMap.get(student._id.toString());
-      if (existingAttendance) {
-        return {
-          ...existingAttendance,
-          student: {
-            _id: student._id,
-            fullName: student.fullName,
-            admissionNo: student.admissionNo,
-            department: student.department,
-            subDepartments: student.subDepartments
-          }
-        };
-      } else {
-        return {
-          _id: null,
-          attendanceDate: attendanceDate,
-          student: {
-            _id: student._id,
-            fullName: student.fullName,
-            admissionNo: student.admissionNo,
-            department: student.department,
-            subDepartments: student.subDepartments
-          },
-          sessions: {},
-          statistics: {
-            totalSessions: 14,
-            presentCount: 14,
-            absentCount: 0,
-            sickCount: 0,
-            leaveCount: 0,
-            attendancePercentage: 100
-          },
-          overallStatus: 'Excellent'
-        };
-      }
-    });
-    
-    // Get sessions
-    let sessions = await AttendanceSession.getInOrder();
-    if (sessions.length === 0) {
-      sessions = await AttendanceSession.initializeDefaults();
+    const report = await loadAttendanceExport(period, !range);
+    const periodName = period.startDate === period.endDate ? period.startDate : `${period.startDate}_to_${period.endDate}`;
+    if (format === 'pdf') {
+      res.attachment(`daily_attendance_${periodName}.pdf`);
+      generateDailyAttendanceReport(report, res);
+    } else {
+      const workbook = buildAttendanceWorkbook(report);
+      const buffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+      res.attachment(`daily_attendance_${periodName}.xlsx`).send(buffer);
     }
-    
-    const attendanceData = {
-      date: attendanceDate,
-      totalStudents: mergedAttendanceRecords.length,
-      attendanceRecords: mergedAttendanceRecords,
-      sessions: sessions.map(session => ({
-        key: session.sessionKey,
-        name: session.displayNames.english || session.displayNames.sanskrit || session.sessionKey,
-        time: session.defaultTime,
-        category: session.category
-      }))
-    };
-    
-    // Generate PDF
-    const filename = `daily_attendance_${date}_${Date.now()}.pdf`;
-    const outputPath = path.join(__dirname, '../temp', filename);
-    
-    // Ensure temp directory exists
-    const tempDir = path.join(__dirname, '../temp');
-    if (!fs.existsSync(tempDir)) {
-      fs.mkdirSync(tempDir, { recursive: true });
-    }
-    
-    await generateDailyAttendanceReport(attendanceData, outputPath);
-    
-    // Send PDF
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    
-    const fileStream = fs.createReadStream(outputPath);
-    fileStream.pipe(res);
-    
-    fileStream.on('end', () => {
-      // Clean up temp file
-      setTimeout(() => {
-        if (fs.existsSync(outputPath)) {
-          fs.unlinkSync(outputPath);
-        }
-      }, 5000);
-    });
-    
   } catch (error) {
-    console.error('Error generating daily attendance PDF:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to generate PDF',
-      error: error.message
-    });
+    console.error('Error generating attendance export:', error);
+    if (res.headersSent) return res.destroy();
+    res.removeHeader('Content-Disposition');
+    res.status(500).json({ success: false, message: 'Could not generate the attendance report.' });
   }
-});
+}
 
-// @route   GET /api/attendance/report/daily/:date/excel
-// @desc    Download daily attendance report as Excel (Admin/Principal/Caretaker)
-// @access  Private
-router.get('/report/daily/:date/excel', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.CARETAKER), async (req, res) => {
-  try {
-    const { date } = req.params;
-    const attendanceDate = new Date(date);
-    attendanceDate.setHours(0, 0, 0, 0);
-    
-    // Get all active students (only status: 'active')
-    const activeStudents = await Student.find({
-      isActive: true,
-      status: 'active'
-    }).select('_id fullName admissionNo').lean();
-    
-    // Get attendance records for the date
-    const attendanceRecords = await DailyAttendance.find({
-      attendanceDate: {
-        $gte: attendanceDate,
-        $lt: new Date(attendanceDate.getTime() + 24 * 60 * 60 * 1000)
-      },
-      student: { $in: activeStudents.map(s => s._id) }
-    }).populate({
-      path: 'student',
-      select: 'fullName admissionNo',
-      match: { isActive: true, status: 'active' }
-    }).lean();
-    
-    // Filter valid records
-    const validAttendanceRecords = attendanceRecords.filter(record => record.student !== null && record.student !== undefined);
-    
-    // Merge with all active students
-    const attendanceMap = new Map();
-    validAttendanceRecords.forEach(record => {
-      if (record.student && record.student._id) {
-        attendanceMap.set(record.student._id.toString(), record);
-      }
-    });
-    
-    const mergedAttendanceRecords = activeStudents.map(student => {
-      const existingAttendance = attendanceMap.get(student._id.toString());
-      if (existingAttendance) {
-        return {
-          ...existingAttendance,
-          student: {
-            _id: student._id,
-            fullName: student.fullName,
-            admissionNo: student.admissionNo
-          }
-        };
-      } else {
-        return {
-          _id: null,
-          attendanceDate: attendanceDate,
-          student: {
-            _id: student._id,
-            fullName: student.fullName,
-            admissionNo: student.admissionNo
-          },
-          sessions: {},
-          statistics: {
-            totalSessions: 14,
-            presentCount: 14,
-            absentCount: 0,
-            sickCount: 0,
-            leaveCount: 0,
-            attendancePercentage: 100
-          },
-          overallStatus: 'Excellent'
-        };
-      }
-    });
-    
-    // Get sessions
-    let sessions = await AttendanceSession.getInOrder();
-    if (sessions.length === 0) {
-      sessions = await AttendanceSession.initializeDefaults();
-    }
-    
-    const statusCode = (status = 'Present') => ({
-      Present: 'P',
-      Absent: 'A',
-      Sick: 'S',
-      Leave: 'L'
-    })[status] || 'P';
-
-    const studentVedaLabel = (student = {}) => {
-      const department = student.department?.name || '';
-      const subDepartments = Array.isArray(student.subDepartments)
-        ? student.subDepartments.map(sub => sub?.name).filter(Boolean).join(', ')
-        : '';
-      return [department, subDepartments].filter(Boolean).join(' - ') || 'N/A';
-    };
-
-    // Prepare Excel data in the Gurukul reference format.
-    const excelData = [];
-
-    excelData.push([`Veda Student's Attendance - ${date}`]);
-    excelData.push(['Legend: P = Present, A = Absent, S = Sick, L = Leave']);
-    excelData.push([]);
-
-    const headerRow = [
-      'S.No',
-      'Admission No',
-      'Student Name',
-      'Veda / Shakha',
-      ...sessions.map(s => s.displayNames.sanskrit || s.displayNames.hindi || s.displayNames.english || s.sessionKey),
-      'P',
-      'A',
-      'S',
-      'L',
-      'Attendance %',
-      'Overall Status'
-    ];
-    excelData.push(headerRow);
-    
-    // Data rows
-    mergedAttendanceRecords.forEach((record, index) => {
-      const student = record.student || {};
-      const row = [
-        index + 1,
-        student.admissionNo || 'N/A',
-        student.fullName || 'Unknown',
-        studentVedaLabel(student),
-        ...sessions.map(session => statusCode(record.sessions?.[session.sessionKey]?.status || 'Present')),
-        record.statistics?.presentCount || 0,
-        record.statistics?.absentCount || 0,
-        record.statistics?.sickCount || 0,
-        record.statistics?.leaveCount || 0,
-        (record.statistics?.attendancePercentage || 0).toFixed(1) + '%',
-        record.overallStatus || 'N/A'
-      ];
-      excelData.push(row);
-    });
-    
-    // Create workbook
-    const wb = XLSX.utils.book_new();
-    const ws = XLSX.utils.aoa_to_sheet(excelData);
-    
-    // Set column widths
-    const colWidths = [
-      { wch: 8 }, // S.No
-      { wch: 15 }, // Admission No
-      { wch: 25 }, // Student Name
-      { wch: 28 }, // Veda / Shakha
-      ...sessions.map(() => ({ wch: 14 })), // Session columns
-      { wch: 10 }, // Present
-      { wch: 10 }, // Absent
-      { wch: 10 }, // Sick
-      { wch: 10 }, // Leave
-      { wch: 12 }, // Attendance %
-      { wch: 15 } // Overall Status
-    ];
-    ws['!cols'] = colWidths;
-    
-    XLSX.utils.book_append_sheet(wb, ws, 'Daily Attendance');
-    
-    // Generate buffer
-    const excelBuffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
-    
-    // Send Excel file
-    const filename = `daily_attendance_${date}_${Date.now()}.xlsx`;
-    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    res.send(excelBuffer);
-    
-  } catch (error) {
-    console.error('Error generating daily attendance Excel:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to generate Excel',
-      error: error.message
-    });
-  }
-});
+const attendanceExportRoles = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.CARETAKER];
+router.get('/report/daily/range/:format(pdf|excel)', auth, permit(...attendanceExportRoles), downloadDailyAttendance);
+router.get('/report/daily/:date/:format(pdf|excel)', auth, permit(...attendanceExportRoles), downloadDailyAttendance);
 
 export default router;
