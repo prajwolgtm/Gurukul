@@ -338,6 +338,27 @@ test('a teacher profile saves the same active roster as the exam custom audience
     const rosters = await Promise.all(attempts.map(response => response.json()));
     assert.deepEqual(rosters.map(roster => roster.students.length).sort(), [0, 1]);
     assert.equal(await Teacher.countDocuments({ 'studentAudience.assignedStudents': fromRule }), 1);
+    const classAudience = {
+      selectionType: 'custom',
+      audienceCriteria: [{ selectionType: 'subDepartment', targetDepartment: String(department), targetSubDepartments: [String(shakha)] }],
+      customStudents: [String(fromRule), String(manuallyAdded), String(leftOut)]
+    };
+    const classPreviewResponse = await call(admin, 'Admin', '/classes/preview-students', 'POST', classAudience);
+    assert.equal(classPreviewResponse.status, 200);
+    const classPreview = await classPreviewResponse.json();
+    assert.deepEqual(classPreview.students.map(student => student._id), [String(fromRule), String(manuallyAdded)]);
+    const classResponse = await call(admin, 'Admin', '/classes', 'POST', {
+      className: 'Mixed audience class', subject: 'Sanskrit', classTeacher: teacherUser, ...classAudience
+    });
+    const createdClass = await classResponse.json();
+    assert.equal(classResponse.status, 201, JSON.stringify(createdClass));
+    assert.deepEqual(createdClass.data.class.students.map(row => row.student._id).sort(), [String(fromRule), String(manuallyAdded)].sort());
+    assert.equal((await call(teacherUser, 'Teacher', '/classes/preview-students', 'POST', classAudience)).status, 403);
+    const invalidClassAudience = { ...classAudience, audienceCriteria: [{ selectionType: 'subDepartment' }] };
+    assert.equal((await call(admin, 'Admin', '/classes/preview-students', 'POST', invalidClassAudience)).status, 400);
+    assert.equal((await call(admin, 'Admin', '/classes', 'POST', {
+      className: 'Invalid class audience', subject: 'Sanskrit', ...invalidClassAudience
+    })).status, 400);
   } finally {
     if (server) await new Promise(resolve => server.close(resolve));
     await mongoose.disconnect();

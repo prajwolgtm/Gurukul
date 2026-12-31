@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import Student from '../models/Student.js';
 
 export const toArray = (value) => {
@@ -77,6 +78,21 @@ export const buildExamStudentQuery = ({
 
   return query;
 };
+
+const isId = value => typeof value === 'string' && mongoose.isObjectIdOrHexString(value);
+const isStandard = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 64;
+const isList = (value, validate) => Array.isArray(value) && value.length > 0 && value.every(validate);
+
+export function normalizeAudienceRule(rule) {
+  const { selectionType, targetDepartment, targetSubDepartments, targetBatches, targetStandards, targetDepartmentStandard } = rule || {};
+  if (selectionType === 'standard' && isList(targetStandards, isStandard)) return { selectionType, targetStandards };
+  if (!isId(targetDepartment)) return null;
+  if (selectionType === 'department') return { selectionType, targetDepartment };
+  if (selectionType === 'departmentStandard' && isStandard(targetDepartmentStandard)) return { selectionType, targetDepartment, targetDepartmentStandard };
+  if (selectionType === 'subDepartment' && isList(targetSubDepartments, isId)) return { selectionType, targetDepartment, targetSubDepartments };
+  if (selectionType === 'batch' && isList(targetBatches, isId)) return { selectionType, targetDepartment, targetBatches };
+  return null;
+}
 
 export const getStudentSelectFields = 'admissionNo fullName currentStandard department subDepartments batches status';
 

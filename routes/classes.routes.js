@@ -16,6 +16,8 @@ import {
   assignedClassFilter, teacherStudentIds, teacherRosterSet, inTeacherRoster, limitAttendanceToRoster
 } from '../utils/teacherStudentScope.js';
 
+import { buildExamStudentQuery, getStudentSelectFields, normalizeAudienceRule, resolveCustomStudentIds } from '../utils/studentAudience.js';
+
 const router = express.Router();
 
 function scopedClass(classData, roster) {
@@ -128,35 +130,64 @@ router.get('/', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROLES.CO
   }
 });
 
+async function classStudentAudience({
+  selectionType, department, targetDepartments, subDepartments, batches,
+  targetStandards, targetDepartmentStandard, customStudents = [], audienceCriteria = []
+}) {
+  const isId = value => typeof value === 'string' && mongoose.isObjectIdOrHexString(value);
+  const toQuery = selection => ({ ...buildExamStudentQuery(selection), isDeleted: { $ne: true } });
+  if (selectionType === 'custom') {
+    if (!Array.isArray(customStudents) || !customStudents.every(isId) || !Array.isArray(audienceCriteria)) return null;
+    const rules = audienceCriteria.map(normalizeAudienceRule);
+    if (rules.some(rule => !rule) || (!rules.length && !customStudents.length)) return null;
+    const ids = await resolveCustomStudentIds({ customStudents, audienceCriteria: rules });
+    return toQuery({ selectionType, customStudents: ids });
+  }
+  if (selectionType === 'department' && targetDepartments !== undefined) {
+    if (!Array.isArray(targetDepartments) || !targetDepartments.length ||
+      !targetDepartments.every(id => isId(id) || id === '__all__')) return null;
+    return toQuery({ selectionType, targetDepartments: targetDepartments.includes('__all__') ? [] : targetDepartments });
+  }
+  if (!department && selectionType === 'subDepartment' && subDepartments?.length &&
+    Array.isArray(subDepartments) && subDepartments.every(isId)) {
+    return toQuery({ selectionType, subDepartments });
+  }
+  if (!department && selectionType === 'batch' && batches?.length &&
+    Array.isArray(batches) && batches.every(isId)) {
+    return toQuery({ selectionType, batches });
+  }
+  const rule = normalizeAudienceRule({
+    selectionType, targetDepartment: department, targetSubDepartments: subDepartments,
+    targetBatches: batches, targetStandards, targetDepartmentStandard
+  });
+  return rule ? toQuery(rule) : null;
+}
+
+const classCreators = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR, ROLES.HOD];
+
+router.post('/preview-students', auth, permit(...classCreators), async (req, res) => {
+  try {
+    const query = await classStudentAudience(req.body);
+    if (!query) return res.status(400).json({ success: false, message: 'Choose a valid class student selection.' });
+    const [totalStudents, students] = await Promise.all([
+      Student.countDocuments(query),
+      Student.find(query).select(getStudentSelectFields)
+        .populate('department', 'name').sort({ fullName: 1, _id: 1 }).limit(25).lean()
+    ]);
+    res.json({ success: true, totalStudents, students });
+  } catch (error) {
+    console.error('Error previewing class students:', error);
+    res.status(500).json({ success: false, message: 'Could not preview students' });
+  }
+});
+
 // 🎓 POST /api/classes - Create new class
 // Restrict creation to Admin/Principal/Coordinator/HOD
-router.post('/', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR, ROLES.HOD), async (req, res) => {
+router.post('/', auth, permit(...classCreators), async (req, res) => {
   try {
-    console.log('📥 Received class creation request:', JSON.stringify({
-      className: req.body.className,
-      selectionType: req.body.selectionType,
-      department: req.body.department,
-      subDepartments: req.body.subDepartments,
-      batches: req.body.batches,
-      hasStudents: !!req.body.students
-    }, null, 2));
-    
     const {
-      className,
-      subject,
-      description,
-      students = [], // Array of { studentId, academicSource: { department, subDepartment, batch } }
-      // Student selection criteria (like exam creation)
-      selectionType,
-      department, // targetDepartment
-      subDepartments, // targetSubDepartments
-      batches, // targetBatches
-      customStudents,
-      schedule,
-      academicInfo,
-      settings,
-      additionalTeachers = [],
-      classTeacher
+      className, subject, description, students = [], selectionType,
+      schedule, academicInfo, settings, additionalTeachers = [], classTeacher
     } = req.body;
 
     // Validate required fields and set default academic year
@@ -186,180 +217,26 @@ router.post('/', auth, permit(ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR, R
       });
     }
 
-    // Fetch students based on selection criteria (like exam creation)
-    let studentsToAdd = [];
-    
-    console.log('🔍 Processing student selection:', {
-      hasSelectionType: !!selectionType,
-      selectionType,
-      hasDepartment: !!department,
-      department,
-      hasSubDepartments: !!subDepartments,
-      subDepartmentsCount: subDepartments?.length || 0,
-      hasBatches: !!batches,
-      batchesCount: batches?.length || 0,
-      hasCustomStudents: !!customStudents,
-      customStudentsCount: customStudents?.length || 0,
-      hasStudentsArray: students.length > 0
-    });
-    
+    let studentsToAdd = students;
     if (selectionType) {
-      // Build student query based on selection type
-      // Don't filter by isDeleted or isActive in query - we'll filter after fetching
-      // This handles cases where students might be incorrectly marked
-      let studentQuery = {};
-      
-      console.log('📋 Class Creation - Student Selection:', {
-        selectionType,
-        department,
-        subDepartments,
-        batches,
-        customStudents: customStudents?.length || 0
-      });
-      
-      if (selectionType === 'department' && department) {
-        // Mongoose handles ObjectId conversion automatically, but ensure it's valid
-        if (mongoose.Types.ObjectId.isValid(department)) {
-          studentQuery.department = new mongoose.Types.ObjectId(department);
-        } else {
-          studentQuery.department = department;
-        }
-        console.log('🔍 Querying students for department:', department);
-      } else if (selectionType === 'subDepartment' && subDepartments && subDepartments.length > 0) {
-        // Students can have multiple sub-departments, so use $in
-        studentQuery.subDepartments = { $in: subDepartments };
-        // Also filter by department if provided
-        if (department) {
-          studentQuery.department = department;
-        }
-        console.log('🔍 Querying students for sub-departments:', subDepartments);
-      } else if (selectionType === 'batch' && batches && batches.length > 0) {
-        // Students can have multiple batches, so use $in
-        studentQuery.batches = { $in: batches };
-        // Also filter by department if provided
-        if (department) {
-          studentQuery.department = department;
-        }
-        console.log('🔍 Querying students for batches:', batches);
-      } else if (selectionType === 'custom' && customStudents && customStudents.length > 0) {
-        studentQuery._id = { $in: customStudents };
-        console.log('🔍 Querying custom students:', customStudents);
-      } else {
-        console.warn('⚠️ No valid selection criteria provided');
-      }
-      
-      // Ensure isDeleted is NOT in the query
-      delete studentQuery.isDeleted;
-      delete studentQuery.isActive;
-      
-      console.log('📊 Student Query (final):', JSON.stringify(studentQuery, null, 2));
-      
-      // Fetch students based on query - don't filter by isDeleted in the query
-      let fetchedStudents = await Student.find(studentQuery)
-        .select('_id department subDepartments batches fullName admissionNo isActive isDeleted')
-        .lean();
-      
-      console.log(`✅ Found ${fetchedStudents.length} students matching criteria (before filtering)`);
-      
-      // Show what we found
-      if (fetchedStudents.length > 0) {
-        console.log('Sample found students:', fetchedStudents.slice(0, 3).map(s => ({ 
-          id: s._id, 
-          name: s.fullName,
-          admissionNo: s.admissionNo,
-          dept: s.department?.toString(),
-          isDeleted: s.isDeleted,
-          isActive: s.isActive
-        })));
-      }
-      
-      // Filter out deleted students (but be lenient - only exclude if explicitly set to true)
-      fetchedStudents = fetchedStudents.filter(s => s.isDeleted !== true);
-      console.log(`✅ After filtering deleted: ${fetchedStudents.length} students`);
-      
-      // Filter to only active students (if isActive field exists, otherwise include all)
-      const activeStudents = fetchedStudents.filter(s => s.isActive !== false);
-      
-      console.log(`✅ Final: ${fetchedStudents.length} total students, ${activeStudents.length} active for selection type: ${selectionType}`);
-      
-      // Debug: Show sample students if found
-      if (activeStudents.length > 0) {
-        console.log('✅ Students to add:', activeStudents.slice(0, 5).map(s => ({ 
-          id: s._id, 
-          name: s.fullName,
-          admissionNo: s.admissionNo,
-          dept: s.department?.toString()
-        })));
-      }
-      
-      studentsToAdd = activeStudents.map(student => ({
+      const query = await classStudentAudience(req.body);
+      if (!query) return res.status(400).json({ success: false, message: 'Choose a valid class student selection.' });
+      const matchingStudents = await Student.find(query).select('department subDepartments batches').lean();
+      studentsToAdd = matchingStudents.map(student => ({
         studentId: student._id,
         academicSource: {
-          department: student.department || null,
-          subDepartment: Array.isArray(student.subDepartments) && student.subDepartments.length > 0 
-            ? student.subDepartments[0] 
-            : null,
-          batch: Array.isArray(student.batches) && student.batches.length > 0 
-            ? student.batches[0] 
-            : null
+          department: student.department,
+          subDepartment: student.subDepartments?.[0],
+          batch: student.batches?.[0]
         }
       }));
-    } else if (students.length > 0) {
-      // Use provided students array (backward compatibility)
-      studentsToAdd = students;
-    }
-    
-    console.log(`📝 Total students to add: ${studentsToAdd.length}`);
-    
-    // Warn if no students but don't fail - class can be created without students
-    if (studentsToAdd.length === 0 && selectionType) {
-      console.warn('⚠️ WARNING: No students found based on selection criteria. Class will be created without students.');
-      console.warn('Selection criteria:', {
-        selectionType,
-        department,
-        subDepartments,
-        batches
-      });
-    }
-
-    // Validate students exist (only if students were supposed to be added)
-    if (studentsToAdd.length > 0) {
-      const studentIds = studentsToAdd.map(s => s.studentId).filter(id => id);
-      
-      if (studentIds.length === 0) {
-        return res.status(400).json({
-          success: false,
-          message: 'No valid student IDs found based on selection criteria'
-        });
+    } else if (studentsToAdd.length) {
+      const studentIds = studentsToAdd.map(student => student.studentId).filter(Boolean);
+      if (!studentIds.length || studentIds.some(id => !mongoose.isObjectIdOrHexString(id))) {
+        return res.status(400).json({ success: false, message: 'Some student IDs are invalid' });
       }
-      
-      // Validate ObjectIds
-      const validObjectIds = studentIds.filter(id => mongoose.Types.ObjectId.isValid(id));
-      
-      if (validObjectIds.length !== studentIds.length) {
-        return res.status(400).json({
-          success: false,
-          message: 'Some student IDs are invalid'
-        });
-      }
-      
-      // Don't filter by isDeleted here - we already filtered in the selection phase
-      const validStudents = await Student.find({ 
-        _id: { $in: validObjectIds }
-      });
-      
-      if (validStudents.length === 0) {
-        // Don't fail - allow class creation without students (they can be added later)
-        console.warn('⚠️ No valid students found after validation, but allowing class creation');
-        studentsToAdd = [];
-      } else {
-        // Update studentsToAdd with only valid students
-        const validStudentIds = validStudents.map(s => s._id.toString());
-        studentsToAdd = studentsToAdd.filter(s => validStudentIds.includes(s.studentId.toString()));
-        console.log(`✅ Validated ${studentsToAdd.length} students to add to class`);
-      }
-    } else {
-      console.warn('⚠️ No students to add - class will be created empty');
+      const existingIds = new Set((await Student.distinct('_id', { _id: { $in: studentIds } })).map(String));
+      studentsToAdd = studentsToAdd.filter(student => existingIds.has(String(student.studentId)));
     }
 
     // Create new class
