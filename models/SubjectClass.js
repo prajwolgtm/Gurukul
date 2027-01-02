@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import mongoosePaginate from 'mongoose-paginate-v2';
+import { isCalendarDate } from '../utils/calendarDates.js';
 import { withTimestamps, oid } from './_base.js';
 
 const SubjectClassSchema = withTimestamps(new mongoose.Schema({
@@ -69,6 +70,11 @@ const SubjectClassSchema = withTimestamps(new mongoose.Schema({
   
   // Class schedule and timing
   schedule: {
+    sessionDates: {
+      type: [String],
+      default: undefined,
+      validate: { validator: dates => dates.every(isCalendarDate), message: 'Invalid class date.' }
+    },
     dayOfWeek: [{
       type: String,
       enum: ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']

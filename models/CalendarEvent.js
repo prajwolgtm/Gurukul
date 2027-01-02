@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 
 const calendarEventSchema = new mongoose.Schema({
   date: { type: String, required: true },
-  kind: { type: String, enum: ['tithi', 'holiday', 'event'], required: true },
+  kind: { type: String, enum: ['tithi', 'nakshatra', 'holiday', 'event'], required: true },
   title: { type: String, required: true, trim: true, maxlength: 120 },
   details: { type: String, trim: true, maxlength: 1000, default: '' },
   noClasses: { type: Boolean, default: false },

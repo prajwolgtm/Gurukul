@@ -1,4 +1,5 @@
 import express from 'express';
+import { isCalendarDate } from '../utils/calendarDates.js';
 import mongoose from 'mongoose';
 import { auth } from '../middleware/auth.js';
 import { permit, requireAccessLevel } from '../middleware/rbac.js';
@@ -165,6 +166,13 @@ async function classStudentAudience({
 
 const classCreators = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR, ROLES.HOD];
 
+const validSessionDates = dates => dates === undefined || (Array.isArray(dates) && dates.every(isCalendarDate));
+
+function exactSchedule(schedule) {
+  if (schedule?.sessionDates === undefined) return schedule;
+  return { ...schedule, sessionDates: [...new Set(schedule.sessionDates)].sort(), dayOfWeek: [] };
+}
+
 router.post('/preview-students', auth, permit(...classCreators), async (req, res) => {
   try {
     const query = await classStudentAudience(req.body);
@@ -189,6 +197,10 @@ router.post('/', auth, permit(...classCreators), async (req, res) => {
       className, subject, description, students = [], selectionType,
       schedule, academicInfo, settings, additionalTeachers = [], classTeacher
     } = req.body;
+
+    if (!validSessionDates(schedule?.sessionDates)) {
+      return res.status(400).json({ success: false, message: 'Choose valid class dates.' });
+    }
 
     // Validate required fields and set default academic year
     const academicYear = academicInfo?.academicYear || getCurrentAcademicYear();
@@ -253,7 +265,7 @@ router.post('/', auth, permit(...classCreators), async (req, res) => {
         notes: s.notes,
         status: 'active'
       })),
-      schedule: schedule || {},
+      schedule: exactSchedule(schedule) || {},
       academicInfo: {
         academicYear: academicYear,
         term: academicInfo?.term || 'annual',
@@ -391,6 +403,16 @@ router.put('/:id', auth, permit(ROLES.HOD, ROLES.PRINCIPAL, ROLES.ADMIN), async 
     }
 
     const updates = req.body;
+    if (!validSessionDates(updates.schedule?.sessionDates)) {
+      return res.status(400).json({ success: false, message: 'Choose valid class dates.' });
+    }
+    if (updates.schedule !== undefined) {
+      const existingDates = classData.schedule?.sessionDates;
+      updates.schedule = exactSchedule({
+        ...classData.toObject().schedule, ...updates.schedule,
+        sessionDates: updates.schedule?.sessionDates ?? existingDates
+      });
+    }
     delete updates._id;
     delete updates.createdBy;
     delete updates.createdAt;

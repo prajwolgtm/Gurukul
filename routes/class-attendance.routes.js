@@ -1,4 +1,5 @@
 import express from 'express';
+import { dateInIndia, isCalendarDate } from '../utils/calendarDates.js';
 import { auth } from '../middleware/auth.js';
 import { permit, requireAccessLevel } from '../middleware/rbac.js';
 import { ROLES } from '../utils/roles.js';
@@ -103,6 +104,10 @@ router.post('/mark', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROL
 
     // Check if attendance already exists for this date
     const attendanceDate = new Date(date);
+    if (!Number.isFinite(+attendanceDate) || (typeof date === 'string' && date.length === 10 && !isCalendarDate(date))) {
+      return res.status(400).json({ success: false, message: 'Choose a valid attendance date.' });
+    }
+    const classDay = isCalendarDate(date) ? date : dateInIndia(attendanceDate);
     attendanceDate.setHours(0, 0, 0, 0);
     
     console.log(`🔍 Checking for existing attendance on date: ${date} -> ${attendanceDate.toISOString()}`);
@@ -120,6 +125,11 @@ router.post('/mark', auth, permit(ROLES.TEACHER, ROLES.HOD, ROLES.PRINCIPAL, ROL
     console.log(`${existingAttendance ? '✅ Found existing attendance' : '❌ No existing attendance found'}`);
     if (existingAttendance) {
       console.log(`📄 Existing sessionId: ${existingAttendance.sessionId}, sessionDate: ${existingAttendance.sessionDate.toISOString()}`);
+    }
+
+    const plannedDates = subjectClass.schedule?.sessionDates;
+    if (!existingAttendance && plannedDates && !plannedDates.includes(classDay)) {
+      return res.status(400).json({ success: false, message: 'This class is not scheduled for the selected date.' });
     }
 
     // If attendance exists, update it instead of creating new one

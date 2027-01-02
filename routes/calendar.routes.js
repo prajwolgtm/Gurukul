@@ -9,7 +9,7 @@ import { auth } from '../middleware/auth.js';
 import { permit } from '../middleware/rbac.js';
 import { FULL_ACCESS_ROLES, ROLES } from '../utils/roles.js';
 import { teacherStudentIds } from '../utils/teacherStudentScope.js';
-import { bengaluruTithis, calendarMonth, dateInIndia, isCalendarDate } from '../utils/calendarDates.js';
+import { bengaluruPanchang, bengaluruTithis, calendarMonth, dateInIndia, isCalendarDate } from '../utils/calendarDates.js';
 
 const router = express.Router();
 const canManage = permit(...FULL_ACCESS_ROLES);
@@ -22,7 +22,7 @@ const teachingAccounts = { role: ROLES.TEACHER, isActive: true };
 
 function eventInput(body) {
   const { date, kind, title, details = '', noClasses = false } = body || {};
-  if (!isCalendarDate(date) || !['tithi', 'holiday', 'event'].includes(kind) ||
+  if (!isCalendarDate(date) || !['tithi', 'nakshatra', 'holiday', 'event'].includes(kind) ||
       typeof title !== 'string' || !title.trim() || title.trim().length > 120 ||
       typeof details !== 'string' || details.length > 1000 || typeof noClasses !== 'boolean') return null;
   return { date, kind, title: title.trim(), details: details.trim(), noClasses };
@@ -32,6 +32,33 @@ function calendarEvent(event) {
   const { _id, date, kind, title, details, noClasses, originalDate, paksha } = event;
   return { _id, date, kind, title, details, noClasses, originalDate, paksha };
 }
+
+async function monthEvents({ first, next }) {
+  const range = { $gte: first, $lt: next };
+  const records = await CalendarEvent.find({
+    $or: [{ date: range, deleted: false }, { originalDate: range }]
+  }).select(eventFields + ' deleted').lean();
+  const entries = records.filter(event => !event.deleted && event.date >= first && event.date < next);
+  const storedTithiDates = new Set(records.flatMap(event => [
+    event.originalDate, event.kind === 'tithi' && !event.deleted ? event.date : null
+  ]));
+  const storedNakshatraDates = new Set(entries.filter(event => event.kind === 'nakshatra').map(event => event.date));
+  const calculated = [];
+  for (const { date, title, paksha, noClasses, nakshatra } of bengaluruPanchang(first, next)) {
+    if (!storedTithiDates.has(date)) calculated.push({ _id: date, date, title, paksha, noClasses, kind: 'tithi', calculated: true });
+    if (!storedNakshatraDates.has(date)) calculated.push({ _id: date, date, title: nakshatra, kind: 'nakshatra', calculated: true });
+  }
+  return [...entries.map(calendarEvent), ...calculated];
+}
+
+const isAmavasya = entry => entry.kind === 'tithi' && /^(amavasya|amavasai|अमावस्या|ಅಮಾವಾಸ್ಯೆ)$/iu.test(entry.title.trim());
+
+router.get('/planning', handler(async (req, res) => {
+  const bounds = calendarMonth(req.query.month);
+  if (!bounds) return invalid(res, 'Choose a valid month.');
+  const entries = await monthEvents(bounds);
+  res.json({ amavasyaDates: [...new Set(entries.filter(isAmavasya).map(entry => entry.date))].sort() });
+}));
 
 function birthdays(profiles, month, next, personType) {
   return profiles.flatMap(profile => {
@@ -55,7 +82,7 @@ router.get('/', handler(async (req, res) => {
   if (teaching) taskFilter.assigned_to = req.user.id;
 
   const [events, students, teachers, tasks] = await Promise.all([
-    CalendarEvent.find({ date: { $gte: first, $lt: next }, deleted: false }).select(eventFields).lean(),
+    monthEvents(bounds),
     manager || teaching || req.user.role === ROLES.OFFICE_STAFF
       ? Student.find(studentFilter).select('fullName dateOfBirth').lean() : [],
     manager || teaching || req.user.role === ROLES.OFFICE_STAFF
@@ -66,7 +93,7 @@ router.get('/', handler(async (req, res) => {
   ]);
   res.json({
     entries: [
-      ...events.map(calendarEvent),
+      ...events,
       ...birthdays(students, first, next, 'student'),
       ...birthdays(teachers, first, next, 'teacher'),
       ...tasks.map(task => ({
