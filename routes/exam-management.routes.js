@@ -14,14 +14,13 @@ import { permit } from '../middleware/rbac.js';
 import { ROLES } from '../utils/roles.js';
 import { getCurrentAcademicYear, getAcademicYearFromDate } from '../utils/academicYear.js';
 import { referenceId } from '../utils/resultReport.js';
-import { buildExamSubjectsWithTeachers, canEnterSubjectMarks, examMarksAudience } from '../utils/subjectAccess.js';
+import { buildExamSubjectsWithTeachers, canEnterSubjectMarks, canViewExamRemarks, examMarksAudience, hasWholeExamView } from '../utils/subjectAccess.js';
 
 import { toArray, buildExamStudentQuery, getStudentSelectFields, resolveCustomStudentIds } from '../utils/studentAudience.js';
 
 import { assignedClassFilter, teacherStudentIds } from '../utils/teacherStudentScope.js';
 
 const router = express.Router();
-const examRemarksRoles = [ROLES.ADMIN, ROLES.PRINCIPAL, ROLES.COORDINATOR, ROLES.HOD, ROLES.TEACHER];
 
 // ==================== SUBJECTS ====================
 
@@ -301,7 +300,7 @@ router.get('/', auth, async (req, res) => {
     console.log('📋 Exam query:', JSON.stringify(query));
     const assignedIds = req.user.role === ROLES.TEACHER ? await teacherStudentIds(req.user.id) : null;
     const examsRaw = await Exam.find(query)
-      .select(examRemarksRoles.includes(req.user.role) ? '+remarks' : '-remarks')
+      .select(canViewExamRemarks(req.user.role) ? '+remarks' : '-remarks')
       .populate('targetDepartment', 'name code')
       .populate('targetDepartments', 'name code')
       .populate('targetSubDepartments', 'name code')
@@ -351,16 +350,17 @@ router.get('/', auth, async (req, res) => {
     
     // Calculate eligible students count for each exam
     const examsWithCounts = await Promise.all(pagedExams.map(async (exam) => {
+      const wholeView = hasWholeExamView(exam, req.user.id);
       const delegated = assignedIds && exam.subjects.some(subject => canEnterSubjectMarks(subject, req.user.id));
       const examData = exam.toObject();
-      if (assignedIds) {
+      if (assignedIds && !wholeView) {
         const assigned = new Set(assignedIds.map(String));
         examData.customStudents = examData.customStudents.filter(student => assigned.has(String(student?._id || student)));
       }
       let count = 0;
       try {
         const audience = await examMarksAudience(exam);
-        const query = assignedIds && !delegated
+        const query = assignedIds && !delegated && !wholeView
           ? { $and: [audience, { _id: { $in: assignedIds } }] } : audience;
         count = await Student.countDocuments(query);
       } catch (error) {
@@ -393,7 +393,7 @@ router.get('/', auth, async (req, res) => {
 router.get('/:id', auth, async (req, res) => {
   try {
     const exam = await Exam.findById(req.params.id)
-      .select(examRemarksRoles.includes(req.user.role) ? '+remarks' : '-remarks')
+      .select(canViewExamRemarks(req.user.role) ? '+remarks' : '-remarks')
       .populate('targetDepartment', 'name code')
       .populate('targetDepartments', 'name code')
       .populate('targetSubDepartments', 'name code')
@@ -414,7 +414,7 @@ router.get('/:id', auth, async (req, res) => {
     if ([ROLES.TEACHER, ROLES.HOD].includes(req.user.role)) {
       const userId = req.user.id.toString();
       const hasAccess = referenceId(exam.createdBy) === userId ||
-        exam.invigilators.some(teacher => referenceId(teacher) === userId) ||
+        hasWholeExamView(exam, userId) ||
         exam.subjects.some(subject => subject.teacherAccess?.some(link => referenceId(link.teacher) === userId));
       if (!hasAccess) return res.status(403).json({ success: false, message: 'You do not have access to this exam.' });
     }
@@ -423,7 +423,8 @@ router.get('/:id', auth, async (req, res) => {
     const delegated = teacher && req.query.entryOnly === 'true' &&
       exam.subjects.some(subject => canEnterSubjectMarks(subject, req.user.id));
     const assignedIds = teacher ? await teacherStudentIds(req.user.id) : null;
-    const rosterScope = assignedIds && !delegated ? { _id: { $in: assignedIds } } : {};
+    const wholeView = req.query.entryOnly !== 'true' && hasWholeExamView(exam, req.user.id);
+    const rosterScope = assignedIds && !delegated && !wholeView ? { _id: { $in: assignedIds } } : {};
     const audience = await examMarksAudience(exam);
     const findStudents = query => Student.find(query)
       .select(getStudentSelectFields)
@@ -445,7 +446,7 @@ router.get('/:id', auth, async (req, res) => {
         });
       }
     }
-    if (assignedIds) {
+    if (assignedIds && !wholeView) {
       const assigned = new Set(assignedIds.map(String));
       exam.customStudents = exam.customStudents.filter(student => assigned.has(String(student?._id || student)));
     }

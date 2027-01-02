@@ -7,6 +7,8 @@ import User from '../models/User.js';
 import reportRouter from '../routes/exam-reports.routes.js';
 import parentRouter from '../routes/parent-dashboard.routes.js';
 import marksRouter from '../routes/exam-marks.routes.js';
+import profileRouter from '../routes/student-profile.routes.js';
+import Teacher from '../models/Teacher.js';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import Exam from '../models/Exam.js';
 import Student from '../models/Student.js';
@@ -119,6 +121,93 @@ test('publishing releases only ready report cards, with a stable date and parent
     assert.equal(Buffer.from(await response.arrayBuffer()).subarray(0, 5).toString(), '%PDF-');
     assert.equal((await (await call(publish, 'Admin', 'PUT')).json()).publishedCount, 0);
     assert.equal((await ExamMarks.findOne({ student })).publishedAt.toISOString(), data[0].publishedAt);
+  } finally {
+    if (previousSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousSecret;
+    if (server) await new Promise(resolve => server.close(resolve));
+    await mongoose.disconnect();
+    await mongo.stop();
+  }
+});
+
+test('whole-exam viewers can read all students and pending subjects without gaining marks or profile edit access', async () => {
+  const mongo = await MongoMemoryServer.create();
+  const previousSecret = process.env.JWT_SECRET;
+  let server;
+  try {
+    process.env.JWT_SECRET = 'local-exam-view-test';
+    await mongoose.connect(mongo.getUri(), { autoIndex: false });
+    const id = () => new mongoose.Types.ObjectId();
+    const viewer = id(), assignedTeacher = id(), parent = id(), exam = id(), subject = id(), otherSubject = id();
+    const partiallyMarked = id(), marked = id(), untouched = id(), absent = id(), outsideExam = id();
+    await User.collection.insertMany([
+      { _id: viewer, email: 'viewer@example.test', role: 'Teacher', isActive: true },
+      { _id: assignedTeacher, email: 'assigned@example.test', role: 'Teacher', isActive: true },
+      { _id: parent, email: 'parent@example.test', role: 'Parent', isActive: true }
+    ]);
+    await Teacher.collection.insertOne({ user: assignedTeacher, studentAudience: { assignedStudents: [marked] } });
+    await Student.collection.insertMany([partiallyMarked, marked, untouched, absent, outsideExam].map((student, index) => ({
+      _id: student, fullName: 'Sample ' + (index + 1), admissionNo: String(index + 1),
+      status: 'active', isActive: true, ...(student === marked && { linkedStudent: parent })
+    })));
+    await Subject.collection.insertMany([{ _id: subject, name: 'Veda' }, { _id: otherSubject, name: 'Sanskrit' }]);
+    await Exam.collection.insertOne({
+      _id: exam, status: 'ongoing', name: 'Half Yearly', academicYear: '2027-2028', selectionType: 'custom',
+      remarks: 'Check the oral marks before publishing.',
+      customStudents: [partiallyMarked, marked, untouched, absent], invigilators: [viewer],
+      subjects: [subject, otherSubject].map(id => ({ subject: id, maxMarks: 100, passingMarks: 40 }))
+    });
+    const mark = (subject, marksObtained) => ({ subject, marksObtained, maxMarks: 100, passingMarks: 40 });
+    await ExamMarks.collection.insertMany([
+      { exam, student: partiallyMarked, subjectMarks: [mark(subject, 82)] },
+      { exam, student: marked, status: 'published', subjectMarks: [mark(subject, 0), mark(otherSubject, 71)] },
+      { exam, student: absent, isPresent: false, subjectMarks: [] }
+    ]);
+    const app = express().use(express.json()).use('/profiles', profileRouter).use('/reports', reportRouter).use('/marks', marksRouter);
+    server = await new Promise(resolve => {
+      const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
+    });
+    const call = (actor, path, method = 'GET', body) => fetch('http://127.0.0.1:' + server.address().port + path, {
+      method, headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + jwt.sign({
+          id: String(actor), role: actor === parent ? 'Parent' : 'Teacher'
+        }, process.env.JWT_SECRET)
+      },
+      body: body && JSON.stringify(body)
+    });
+    const path = '/reports/exam/' + exam + '?format=detailed';
+    const response = await call(viewer, path);
+    assert.equal(response.status, 200);
+    const { data } = await response.json();
+    assert.equal(data.wholeExamView, true);
+    assert.equal(data.canDownloadExamPdfs, false);
+    assert.equal(data.exam.remarks, 'Check the oral marks before publishing.');
+    assert.deepEqual(data.results.map(row => row.student.id), [partiallyMarked, marked, untouched, absent].map(String));
+    assert.deepEqual([
+      data.statistics.totalStudents, data.statistics.marksEntered,
+      data.statistics.marksPending, data.statistics.marksAbsent
+    ], [4, 3, 3, 2]);
+    assert.equal(data.results[0].marks.subjectMarks[0].marksObtained, 82);
+    assert.equal(data.results[1].marks.subjectMarks[0].marksObtained, 0);
+    assert.equal(data.results[2].attendance, 'unmarked');
+    assert.equal((await call(assignedTeacher, path)).status, 403);
+    assert.equal((await call(parent, path)).status, 403);
+    assert.equal((await call(viewer, '/profiles/' + marked)).status, 403);
+    assert.equal((await call(viewer, '/marks/subject-bulk', 'POST', {
+      examId: exam, subjectId: subject, marksRows: [{ student: partiallyMarked, marksObtained: 50 }]
+    })).status, 403);
+
+    const profile = await call(assignedTeacher, '/profiles/' + marked);
+    assert.equal(profile.status, 200);
+    assert.equal((await profile.json()).data.exams.recent[0].examRemarks, data.exam.remarks);
+    assert.equal((await call(assignedTeacher, '/profiles/' + partiallyMarked)).status, 403);
+    const parentProfile = await call(parent, '/profiles/' + marked);
+    assert.equal(parentProfile.status, 200);
+    assert.equal((await parentProfile.json()).data.exams.recent[0].examRemarks, undefined);
+    const studentReport = await call(assignedTeacher, '/reports/student/' + marked);
+    assert.equal(studentReport.status, 200);
+    assert.equal((await studentReport.json()).data.examResults[0].examRemarks, data.exam.remarks);
   } finally {
     if (previousSecret === undefined) delete process.env.JWT_SECRET;
     else process.env.JWT_SECRET = previousSecret;

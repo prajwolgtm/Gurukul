@@ -1,6 +1,13 @@
 import Batch from '../models/Batch.js';
 import { buildExamStudentQuery } from './studentAudience.js';
 import { referenceId } from './resultReport.js';
+import { ROLES } from './roles.js';
+
+export const canViewExamRemarks = role =>
+  [ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.HOD, ROLES.TEACHER].includes(role);
+
+export const hasWholeExamView = (exam, userId) =>
+  Boolean(exam.invigilators?.some(teacher => referenceId(teacher) === String(userId)));
 
 export const canEnterSubjectMarks = (subject, userId) => subject.teacherAccess?.some(link =>
   referenceId(link.teacher) === String(userId) && link.permission === 'edit'

@@ -16,6 +16,7 @@ import { staffStudentScope } from '../utils/leaveAccess.js';
 import { loadStudentWellness, WELLNESS_ROLES } from '../utils/todayAttendance.js';
 import { writeStudentProfiles } from '../utils/studentProfilePdf.js';
 
+import { canViewExamRemarks } from '../utils/subjectAccess.js';
 import { requireAssignedStudent } from '../utils/teacherStudentScope.js';
 
 const router = express.Router();
@@ -210,6 +211,7 @@ const buildExamSummary = (examMarks = []) => {
     examName: mark.exam?.name || 'Exam',
     examType: mark.exam?.examType,
     examDate: mark.exam?.examDate,
+    examRemarks: mark.exam?.remarks,
     status: mark.status,
     isPresent: mark.isPresent,
     percentage: mark.overallPercentage,
@@ -463,7 +465,8 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), requireAssignedStud
         .lean(),
       AttendanceSession.getInOrder(),
       ExamMarks.find({ student: studentId })
-        .populate('exam', 'name examDate examType status academicYear')
+        .populate('exam', 'name examDate examType status academicYear' +
+          (canViewExamRemarks(userRole) ? ' remarks' : ''))
         .sort({ 'exam.examDate': -1 })
         .limit(10)
         .lean(),

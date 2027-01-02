@@ -10,18 +10,18 @@ import ExamMarks from '../models/ExamMarks.js';
 import Student from '../models/Student.js';
 import Subject from '../models/Subject.js';
 import { generateSubjectMarksheet, generateStudentMarksheet, generateCompleteExamReport, generateExamResultCards } from '../utils/resultPdf.js';
-import { buildReportExamQuery, buildResultReport } from '../utils/resultReport.js';
-import { loadReportEntries, examReportResponse } from '../utils/resultReportData.js';
+import { buildReportExamQuery, buildResultReport, referenceId } from '../utils/resultReport.js';
+import { loadReportEntries, examReportResponse, sortReportEntries } from '../utils/resultReportData.js';
 import { sendReportPdf } from '../utils/sendReportPdf.js';
+import { canViewExamRemarks, examMarksAudience, hasWholeExamView } from '../utils/subjectAccess.js';
 
 import { requireAssignedStudent, teacherStudentIds } from '../utils/teacherStudentScope.js';
 
 const router = express.Router();
 const hasTeacherExamAccess = (exam, userId) => {
-  const id = userId.toString();
-  return exam.createdBy?._id?.toString() === id || exam.createdBy?.toString() === id ||
-    exam.invigilators?.some(teacher => (teacher?._id || teacher).toString() === id) ||
-    exam.subjects?.some(subject => subject.teacherAccess?.some(link => (link.teacher?._id || link.teacher).toString() === id));
+  const id = String(userId);
+  return referenceId(exam.createdBy) === id || hasWholeExamView(exam, id) ||
+    exam.subjects?.some(subject => subject.teacherAccess?.some(link => referenceId(link.teacher) === id));
 };
 
 // ==================== EXAM REPORTING APIS ====================
@@ -30,18 +30,32 @@ const hasTeacherExamAccess = (exam, userId) => {
 router.get('/exam/:examId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.HOD, ROLES.TEACHER, ROLES.OFFICE_STAFF), async (req, res) => {
   try {
     const exam = await Exam.findOne(buildReportExamQuery({ examId: req.params.examId }))
+      .select(canViewExamRemarks(req.user.role) ? '+remarks' : '-remarks')
       .populate('subjects.subject', 'name code');
     if (!exam) return res.status(404).json({ success: false, message: 'Exam not found' });
-    if ([ROLES.TEACHER, ROLES.HOD].includes(req.user.role) && !hasTeacherExamAccess(exam, req.user.id)) {
+    const teacher = req.user.role === ROLES.TEACHER;
+    if ((teacher || req.user.role === ROLES.HOD) && !hasTeacherExamAccess(exam, req.user.id)) {
       return res.status(403).json({ success: false, message: 'You do not have access to this exam report.' });
     }
-    const roster = req.user.role === ROLES.TEACHER ? { student: { $in: await teacherStudentIds(req.user.id) } } : {};
-    if (roster.student) {
-      const assigned = new Set(roster.student.$in.map(String));
-      exam.customStudents = exam.customStudents.filter(student => assigned.has(String(student)));
-    }
-    const entries = await loadReportEntries({ exam: exam._id, ...roster });
-    res.json({ success: true, data: examReportResponse(exam, entries, req.query.format === 'detailed') });
+    const assignedIds = teacher ? await teacherStudentIds(req.user.id) : null;
+    const wholeExamView = teacher && hasWholeExamView(exam, req.user.id);
+    const scoped = teacher && !wholeExamView;
+    const pdfStudentIds = teacher ? new Set(assignedIds.map(String)) : null;
+    if (scoped) exam.customStudents = exam.customStudents.filter(student => pdfStudentIds.has(referenceId(student)));
+
+    const audience = await examMarksAudience(exam);
+    const [entries, students] = await Promise.all([
+      loadReportEntries({ exam: exam._id, ...(scoped && { student: { $in: assignedIds } }) }),
+      exam.selectionType ? Student.find(scoped ? { $and: [audience, { _id: { $in: assignedIds } }] } : audience)
+        .select('fullName admissionNo batches').populate('batches', 'name').lean() : []
+    ]);
+    const markedStudents = new Set(entries.map(entry => referenceId(entry.student)));
+    const pending = students.filter(student => !markedStudents.has(referenceId(student)))
+      .map(student => ({ student, unmarked: true }));
+    const data = examReportResponse(exam, sortReportEntries([...entries, ...pending]), req.query.format === 'detailed', pdfStudentIds);
+    res.json({ success: true, data: {
+      ...data, wholeExamView, canDownloadExamPdfs: !teacher || entries.some(entry => pdfStudentIds.has(referenceId(entry.student)))
+    } });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Failed to generate exam report', error: error.message });
   }
@@ -75,161 +89,72 @@ router.put('/exam/:examId/publish', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR,
 // 👤 GET /api/exam-reports/student/:studentId - Student performance report
 router.get('/student/:studentId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, ROLES.PRINCIPAL, ROLES.HOD, ROLES.TEACHER, ROLES.STUDENT, ROLES.OFFICE_STAFF), requireAssignedStudent, async (req, res) => {
   try {
-    const { academicYear, subject, examType, includeUnpublished = 'false' } = req.query;
-
-    // Access control
-    if (req.user.role === ROLES.STUDENT && req.user.linkedStudent?.toString() !== req.params.studentId) {
-      return res.status(403).json({
-        success: false,
-        message: 'Students can only view their own reports'
-      });
+    const { studentId } = req.params;
+    const { academicYear, subject, examType, includeUnpublished } = req.query;
+    const studentRole = req.user.role === ROLES.STUDENT;
+    if (studentRole && referenceId(req.user.linkedStudent) !== studentId) {
+      return res.status(403).json({ success: false, message: 'Students can only view their own reports' });
     }
+    const student = await Student.findOne({ _id: studentId, isDeleted: { $ne: true } })
+      .populate('department', 'name').lean();
+    if (!student) return res.status(404).json({ success: false, message: 'Student not found' });
 
-    // Get student details
-    const student = await Student.findOne({
-      _id: req.params.studentId,
-      isDeleted: false
-    }).populate('academicInfo.department academicInfo.subDepartments.subDepartment academicInfo.batches.batch');
-
-    if (!student) {
-      return res.status(404).json({
-        success: false,
-        message: 'Student not found'
-      });
-    }
-
-    // Build results query
-    let resultsQuery = { student: req.params.studentId, isDeleted: false };
-    
-    // Filter by published results for students and parents
-    if (req.user.role === ROLES.STUDENT) {
-      resultsQuery['result.isPublished'] = true;
-    } else if (includeUnpublished !== 'true') {
-      resultsQuery['result.isPublished'] = true;
-    }
-
-    // Add additional filters
-    if (academicYear || subject || examType) {
-      const examFilters = {};
-      if (academicYear) examFilters['academicInfo.academicYear'] = academicYear;
-      if (subject) examFilters.subject = new RegExp(subject, 'i');
-      if (examType) examFilters.examType = examType;
-
-      const matchingExams = await Exam.find(examFilters).select('_id');
-      resultsQuery.exam = { $in: matchingExams.map(e => e._id) };
-    }
-
-    const results = await ExamResult.find(resultsQuery)
-      .populate('exam', 'examName subject examType schedule academicInfo totalMarks')
-      .populate('examGroup', 'groupName')
-      .sort({ 'exam.schedule.startDate': -1 });
-
-    // Calculate overall statistics
-    const presentResults = results.filter(r => r.attendance.status === 'present');
-    const totalExams = presentResults.length;
-    const passedExams = presentResults.filter(r => r.result.isPass).length;
-    const failedExams = totalExams - passedExams;
-
-    const averagePercentage = totalExams > 0 ? 
-      presentResults.reduce((sum, r) => sum + r.result.finalPercentage, 0) / totalExams : 0;
-
-    const highestPercentage = totalExams > 0 ? 
-      Math.max(...presentResults.map(r => r.result.finalPercentage)) : 0;
-
-    const lowestPercentage = totalExams > 0 ? 
-      Math.min(...presentResults.map(r => r.result.finalPercentage)) : 0;
-
-    // Subject-wise performance
-    const subjectPerformance = presentResults.reduce((acc, result) => {
-      const subject = result.exam.subject;
-      if (!acc[subject]) {
-        acc[subject] = {
-          subject,
-          totalExams: 0,
-          passedExams: 0,
-          averagePercentage: 0,
-          totalMarks: 0
-        };
+    const exams = await Exam.find(buildReportExamQuery({ academicYear, examType })).distinct('_id');
+    const entries = await loadReportEntries({ student: studentId, exam: { $in: exams } },
+      studentRole || includeUnpublished !== 'true', { includeExamRemarks: canViewExamRemarks(req.user.role) });
+    const subjectFilter = typeof subject === 'string' ? subject.trim().toLowerCase() : '';
+    const statsBySubject = new Map();
+    const results = entries.flatMap(entry => {
+      const exam = entry.exam;
+      const report = buildResultReport(exam, entry);
+      const names = report.rows.map(row => row.name);
+      if (subjectFilter && !names.some(name => name.toLowerCase().includes(subjectFilter))) return [];
+      for (const row of report.rows) {
+        if (row.status === 'Pending' || row.status === 'Absent') continue;
+        const stats = statsBySubject.get(row.name) || { subject: row.name, totalExams: 0, passedExams: 0, totalPercentage: 0 };
+        stats.totalExams++;
+        if (row.status === 'Pass') stats.passedExams++;
+        stats.totalPercentage += 100 * row.obtained / row.maximum;
+        statsBySubject.set(row.name, stats);
       }
-      
-      acc[subject].totalExams++;
-      if (result.result.isPass) acc[subject].passedExams++;
-      acc[subject].totalMarks += result.result.finalPercentage;
-      
-      return acc;
-    }, {});
+      return [{
+        examId: exam._id, examName: exam.name || exam.examName, subject: names.join(', '), examType: exam.examType,
+        examRemarks: exam.remarks, date: exam.examDate || exam.schedule?.startDate, attendance: report.status === 'Absent' ? 'absent' : 'present',
+        marks: { obtained: report.complete ? report.total : null, total: report.maximum, percentage: report.percentage },
+        grade: report.grade, status: report.status, isPass: report.status === 'Pass',
+        group: entry.examGroup?.groupName, rank: entry.rank ?? entry.result?.position
+      }];
+    }).sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
 
-    // Calculate averages for each subject
-    Object.values(subjectPerformance).forEach(subject => {
-      subject.averagePercentage = Math.round(subject.totalMarks / subject.totalExams);
-      subject.passPercentage = Math.round((subject.passedExams / subject.totalExams) * 100);
-      delete subject.totalMarks;
-    });
-
-    // Grade distribution
-    const gradeDistribution = presentResults.reduce((acc, result) => {
-      if (result.result.grade) {
-        acc[result.result.grade] = (acc[result.result.grade] || 0) + 1;
-      }
-      return acc;
-    }, {});
-
-    // Performance trend (last 10 exams)
-    const recentResults = presentResults.slice(0, 10);
-    const trend = recentResults.map(result => ({
-      examName: result.exam.examName,
-      subject: result.exam.subject,
-      date: result.exam.schedule.startDate,
-      percentage: result.result.finalPercentage,
-      grade: result.result.grade,
-      status: result.result.status
+    const graded = results.filter(result => result.attendance === 'present' && result.marks.percentage !== null);
+    const percentages = graded.map(result => result.marks.percentage);
+    const passedExams = graded.filter(result => result.isPass).length;
+    const gradeDistribution = {};
+    for (const result of graded) {
+      if (result.grade) gradeDistribution[result.grade] = (gradeDistribution[result.grade] || 0) + 1;
+    }
+    const subjectPerformance = [...statsBySubject.values()].map(({ totalPercentage, ...stats }) => ({
+      ...stats, averagePercentage: Math.round(totalPercentage / stats.totalExams),
+      passPercentage: Math.round(100 * stats.passedExams / stats.totalExams)
     }));
-
-    const report = {
+    res.json({ success: true, data: {
       student: {
-        id: student._id,
-        name: student.personalInfo.fullName,
-        studentId: student.studentId,
-        department: student.academicInfo.department?.name,
-        academicYear: student.academicInfo.academicYear
+        id: student._id, name: student.fullName || student.personalInfo?.fullName,
+        studentId: student.admissionNo || student.studentId, department: student.department?.name || student.academicInfo?.department?.name,
+        academicYear: student.academicYear || student.academicInfo?.academicYear
       },
       overview: {
-        totalExams,
-        passedExams,
-        failedExams,
-        passPercentage: totalExams > 0 ? Math.round((passedExams / totalExams) * 100) : 0,
-        averagePercentage: Math.round(averagePercentage),
-        highestPercentage: Math.round(highestPercentage),
-        lowestPercentage: Math.round(lowestPercentage),
-        gradeDistribution
+        totalExams: graded.length, passedExams, failedExams: graded.filter(result => result.status === 'Fail').length,
+        passPercentage: graded.length ? Math.round(100 * passedExams / graded.length) : 0,
+        averagePercentage: percentages.length ? Math.round(percentages.reduce((sum, value) => sum + value, 0) / percentages.length) : 0,
+        highestPercentage: percentages.length ? Math.round(Math.max(...percentages)) : 0,
+        lowestPercentage: percentages.length ? Math.round(Math.min(...percentages)) : 0, gradeDistribution
       },
-      subjectPerformance: Object.values(subjectPerformance),
-      trend,
-      examResults: results.map(result => ({
-        examId: result.exam._id,
-        examName: result.exam.examName,
-        subject: result.exam.subject,
-        examType: result.exam.examType,
-        date: result.exam.schedule.startDate,
-        group: result.examGroup.groupName,
-        attendance: result.attendance.status,
-        marks: {
-          obtained: result.result.finalMarks,
-          total: result.marks.totalMaxMarks,
-          percentage: result.result.finalPercentage
-        },
-        grade: result.result.grade,
-        status: result.result.status,
-        isPass: result.result.isPass,
-        rank: result.result.position
-      }))
-    };
-
-    res.json({
-      success: true,
-      message: 'Student report generated successfully',
-      data: report
-    });
+      subjectPerformance,
+      trend: graded.slice(0, 10).map(({ marks, examName, subject, date, grade, status }) =>
+        ({ examName, subject, date, grade, status, percentage: marks.percentage })),
+      examResults: results
+    } });
   } catch (error) {
     console.error('Error generating student report:', error);
     res.status(500).json({
