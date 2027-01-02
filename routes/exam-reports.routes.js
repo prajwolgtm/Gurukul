@@ -11,7 +11,7 @@ import Student from '../models/Student.js';
 import Subject from '../models/Subject.js';
 import { generateSubjectMarksheet, generateStudentMarksheet, generateCompleteExamReport, generateExamResultCards } from '../utils/resultPdf.js';
 import { buildReportExamQuery, buildResultReport, referenceId } from '../utils/resultReport.js';
-import { loadReportEntries, examReportResponse, sortReportEntries } from '../utils/resultReportData.js';
+import { loadReportEntries, examReportResponse, reportSubjectMarks, sortReportEntries } from '../utils/resultReportData.js';
 import { sendReportPdf } from '../utils/sendReportPdf.js';
 import { canViewExamRemarks, examMarksAudience, hasWholeExamView } from '../utils/subjectAccess.js';
 
@@ -92,6 +92,8 @@ router.get('/student/:studentId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, R
     const { studentId } = req.params;
     const { academicYear, subject, examType, includeUnpublished } = req.query;
     const studentRole = req.user.role === ROLES.STUDENT;
+    const teacher = req.user.role === ROLES.TEACHER;
+    const publishedOnly = studentRole || (teacher ? includeUnpublished === 'false' : includeUnpublished !== 'true');
     if (studentRole && referenceId(req.user.linkedStudent) !== studentId) {
       return res.status(403).json({ success: false, message: 'Students can only view their own reports' });
     }
@@ -101,7 +103,7 @@ router.get('/student/:studentId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, R
 
     const exams = await Exam.find(buildReportExamQuery({ academicYear, examType })).distinct('_id');
     const entries = await loadReportEntries({ student: studentId, exam: { $in: exams } },
-      studentRole || includeUnpublished !== 'true', { includeExamRemarks: canViewExamRemarks(req.user.role) });
+      publishedOnly, { includeExamRemarks: canViewExamRemarks(req.user.role) });
     const subjectFilter = typeof subject === 'string' ? subject.trim().toLowerCase() : '';
     const statsBySubject = new Map();
     const results = entries.flatMap(entry => {
@@ -120,7 +122,11 @@ router.get('/student/:studentId', auth, permit(ROLES.ADMIN, ROLES.COORDINATOR, R
       return [{
         examId: exam._id, examName: exam.name || exam.examName, subject: names.join(', '), examType: exam.examType,
         examRemarks: exam.remarks, date: exam.examDate || exam.schedule?.startDate, attendance: report.status === 'Absent' ? 'absent' : 'present',
-        marks: { obtained: report.complete ? report.total : null, total: report.maximum, percentage: report.percentage },
+        marks: {
+          obtained: report.complete ? report.total : null, total: report.maximum, percentage: report.percentage,
+          subjectMarks: reportSubjectMarks(report.rows, canViewExamRemarks(req.user.role))
+        },
+        isPublished: report.published,
         grade: report.grade, status: report.status, isPass: report.status === 'Pass',
         group: entry.examGroup?.groupName, rank: entry.rank ?? entry.result?.position
       }];

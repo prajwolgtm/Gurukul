@@ -26,6 +26,12 @@ export function sortReportEntries(entries) {
   return entries.sort((a, b) => String(a.student.admissionNo || '').localeCompare(String(b.student.admissionNo || ''), 'en', { numeric: true }));
 }
 
+export const reportSubjectMarks = (rows, includeRemarks = true) => rows.map(row => ({
+  subject: row.id, subjectName: row.name, name: row.name,
+  marksObtained: row.obtained, obtainedMarks: row.obtained, maxMarks: row.maximum,
+  status: row.status, ...(includeRemarks && { teacherRemarks: row.remarks })
+}));
+
 export function examReportResponse(exam, entries, detailed, pdfStudentIds) {
   const calculated = entries.map(entry => ({ entry, report: buildResultReport(exam, entry) }));
   const complete = calculated.filter(item => item.report.complete);
@@ -56,7 +62,7 @@ export function examReportResponse(exam, entries, detailed, pdfStudentIds) {
       marks: {
         obtained: report.complete ? report.total : null, total: report.maximum, percentage: report.percentage,
         components: report.rows.map(row => ({ name: row.name, maxMarks: row.maximum, obtainedMarks: row.obtained })),
-        subjectMarks: report.rows.map(row => ({ subject: row.id, subjectName: row.name, name: row.name, marksObtained: row.obtained, obtainedMarks: row.obtained, maxMarks: row.maximum, status: row.status, teacherRemarks: row.remarks }))
+        subjectMarks: reportSubjectMarks(report.rows)
       },
       result: { grade: report.grade, status: report.status.toLowerCase(), isPass: report.status === 'Pass', isPublished: !entry.unmarked && report.published }
     })) } : {})

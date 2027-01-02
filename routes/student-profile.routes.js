@@ -16,6 +16,8 @@ import { staffStudentScope } from '../utils/leaveAccess.js';
 import { loadStudentWellness, WELLNESS_ROLES } from '../utils/todayAttendance.js';
 import { writeStudentProfiles } from '../utils/studentProfilePdf.js';
 
+import { buildResultReport } from '../utils/resultReport.js';
+import { reportSubjectMarks } from '../utils/resultReportData.js';
 import { canViewExamRemarks } from '../utils/subjectAccess.js';
 import { requireAssignedStudent } from '../utils/teacherStudentScope.js';
 
@@ -186,7 +188,7 @@ const buildAttendanceSummary = (records = [], sessions = []) => {
   };
 };
 
-const buildExamSummary = (examMarks = []) => {
+const buildExamSummary = (examMarks = [], includeSubjectMarks = false) => {
   if (!examMarks.length) {
     return {
       totalExams: 0,
@@ -205,22 +207,26 @@ const buildExamSummary = (examMarks = []) => {
     ? Math.round(presentExams.reduce((sum, mark) => sum + (mark.overallPercentage || 0), 0) / presentExams.length)
     : 0;
 
-  const recent = examMarks.map(mark => ({
-    id: mark._id,
-    examId: mark.exam?._id,
-    examName: mark.exam?.name || 'Exam',
-    examType: mark.exam?.examType,
-    examDate: mark.exam?.examDate,
-    examRemarks: mark.exam?.remarks,
-    status: mark.status,
-    isPresent: mark.isPresent,
-    percentage: mark.overallPercentage,
-    grade: mark.overallGrade,
-    totalMarks: mark.totalMaxMarks,
-    obtainedMarks: mark.totalMarksObtained,
-    isPassed: mark.isPassed,
-    remarks: mark.remarks
-  }));
+  const recent = examMarks.map(mark => {
+    const report = includeSubjectMarks && mark.exam ? buildResultReport(mark.exam, mark) : null;
+    return {
+      id: mark._id,
+      examId: mark.exam?._id,
+      examName: mark.exam?.name || 'Exam',
+      examType: mark.exam?.examType,
+      examDate: mark.exam?.examDate,
+      examRemarks: mark.exam?.remarks,
+      status: mark.status,
+      isPresent: mark.isPresent,
+      percentage: report ? report.percentage : mark.overallPercentage,
+      grade: mark.overallGrade,
+      totalMarks: mark.totalMaxMarks,
+      obtainedMarks: mark.totalMarksObtained,
+      isPassed: mark.isPassed,
+      remarks: mark.remarks,
+      ...(report && { subjectMarks: reportSubjectMarks(report.rows), isPublished: report.published })
+    };
+  });
 
   return {
     totalExams: examMarks.length,
@@ -458,18 +464,24 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), requireAssignedStud
       });
     }
 
+    const teacher = userRole === ROLES.TEACHER;
+    const examMarksQuery = ExamMarks.find({
+      student: studentId, ...(userRole === ROLES.PARENT && { status: 'published' })
+    }).populate({
+      path: 'exam',
+      select: 'name examDate examType status academicYear' + (canViewExamRemarks(userRole) ? ' remarks' : '') +
+        (teacher ? ' subjects resultsPublished' : ''),
+      ...(teacher && { populate: { path: 'subjects.subject', select: 'name' } })
+    }).sort({ updatedAt: -1 }).limit(10);
+    if (teacher) examMarksQuery.populate('subjectMarks.subject', 'name');
+
     const [attendanceRecords, sessions, examMarks, classAttendance, teacherProfiles] = await Promise.all([
       DailyAttendance.find({ student: studentId })
         .sort({ attendanceDate: -1 })
         .limit(30)
         .lean(),
       AttendanceSession.getInOrder(),
-      ExamMarks.find({ student: studentId })
-        .populate('exam', 'name examDate examType status academicYear' +
-          (canViewExamRemarks(userRole) ? ' remarks' : ''))
-        .sort({ 'exam.examDate': -1 })
-        .limit(10)
-        .lean(),
+      examMarksQuery.lean(),
       // Get class attendance for this student
       ClassAttendance.find({
         'attendance.student': studentId,
@@ -487,7 +499,7 @@ router.get('/:studentId', auth, permit(...STAFF_VIEW_ROLES), requireAssignedStud
       .filter(Boolean).sort((a, b) => a.localeCompare(b));
 
     const attendance = buildAttendanceSummary(attendanceRecords, sessions);
-    const exams = buildExamSummary(examMarks);
+    const exams = buildExamSummary(examMarks, teacher);
     const canSeeManagement = await managementNoteScope(req.user);
     const notes = sanitizeNotes((student.notes || []).filter(note => noteIsVisible(note, userRole, canSeeManagement(student))));
     const canManageWallet = STUDENT_WALLET_ROLES.includes(userRole);

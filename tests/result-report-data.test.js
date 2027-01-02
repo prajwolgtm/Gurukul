@@ -208,6 +208,29 @@ test('whole-exam viewers can read all students and pending subjects without gain
     const studentReport = await call(assignedTeacher, '/reports/student/' + marked);
     assert.equal(studentReport.status, 200);
     assert.equal((await studentReport.json()).data.examResults[0].examRemarks, data.exam.remarks);
+
+    await ExamMarks.collection.updateOne({ exam, student: marked }, { $set: {
+      status: 'draft', subjectMarks: [{ ...mark(subject, 0), teacherRemarks: 'Oral score entered.' }]
+    } });
+    const ongoingPath = '/reports/student/' + marked;
+    const ongoing = await call(assignedTeacher, ongoingPath);
+    assert.equal(ongoing.status, 200);
+    const [unpublished] = (await ongoing.json()).data.examResults;
+    assert.equal(unpublished.isPublished, false);
+    assert.equal(unpublished.examRemarks, data.exam.remarks);
+    assert.equal(unpublished.marks.obtained, null);
+    assert.deepEqual(unpublished.marks.subjectMarks.map(row => [row.name, row.marksObtained, row.status]),
+      [['Veda', 0, 'Fail'], ['Sanskrit', null, 'Pending']]);
+    assert.equal(unpublished.marks.subjectMarks[0].teacherRemarks, 'Oral score entered.');
+    const ongoingProfile = (await (await call(assignedTeacher, '/profiles/' + marked)).json()).data.exams.recent[0];
+    assert.equal(ongoingProfile.isPublished, false);
+    assert.equal(ongoingProfile.examRemarks, data.exam.remarks);
+    assert.deepEqual(ongoingProfile.subjectMarks, unpublished.marks.subjectMarks);
+    assert.deepEqual((await (await call(assignedTeacher, ongoingPath + '?includeUnpublished=false')).json()).data.examResults, []);
+    assert.equal((await call(viewer, ongoingPath + '?includeUnpublished=true')).status, 403);
+    assert.equal((await call(parent, ongoingPath + '?includeUnpublished=true')).status, 403);
+    assert.deepEqual((await (await call(parent, '/profiles/' + marked)).json()).data.exams.recent, []);
+    assert.equal((await call(assignedTeacher, '/reports/pdf/student/' + marked)).status, 404);
   } finally {
     if (previousSecret === undefined) delete process.env.JWT_SECRET;
     else process.env.JWT_SECRET = previousSecret;
