@@ -37,6 +37,7 @@ import parentDashboardRoutes from './routes/parent-dashboard.routes.js';
 import academicYearRoutes from './routes/academic-year.routes.js';
 import systemSettingsRoutes from './routes/system-settings.routes.js';
 import dashboardRoutes from './routes/dashboard.routes.js';
+import calendarRoutes from './routes/calendar.routes.js';
 import notificationRoutes from './routes/notifications.routes.js';
 import { startPushWorker } from './utils/pushDelivery.js';
 
@@ -100,6 +101,7 @@ app.use('/api/parent-dashboard', parentDashboardRoutes);
 app.use('/api/academic-year', academicYearRoutes);
 app.use('/api/system-settings', systemSettingsRoutes);
 app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/calendar', calendarRoutes);
 app.use('/api/notifications', notificationRoutes);
 
 // Basic health check route

@@ -1,0 +1,42 @@
+import { createRequire } from 'node:module';
+
+const { Body, MoonPhase, Observer, SearchRiseSet } = createRequire(import.meta.url)('astronomy-engine');
+export const IST = 'Asia/Kolkata';
+const formatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit'
+});
+const bengaluru = new Observer(12.9716, 77.5946, 920);
+const tithis = [
+  'Pratipada', 'Dwitiya', 'Tritiya', 'Chaturthi', 'Panchami', 'Shashthi', 'Saptami',
+  'Ashtami', 'Navami', 'Dashami', 'Ekadashi', 'Dwadashi', 'Trayodashi', 'Chaturdashi'
+];
+
+export const dateInIndia = date => formatter.format(date);
+
+export function isCalendarDate(value) {
+  if (typeof value !== 'string' || !/^(19|20|21)\d{2}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value + 'T00:00:00Z');
+  return Number.isFinite(+date) && date.toISOString().slice(0, 10) === value;
+}
+
+export function calendarMonth(month) {
+  if (typeof month !== 'string' || !isCalendarDate(month + '-01')) return null;
+  const first = month + '-01';
+  const next = new Date(first);
+  next.setUTCMonth(next.getUTCMonth() + 1);
+  return { first, next: next.toISOString().slice(0, 10) };
+}
+
+export function bengaluruTithis(year) {
+  const entries = [];
+  for (const day = new Date(Date.UTC(year, 0, 1)); day.getUTCFullYear() === year; day.setUTCDate(day.getUTCDate() + 1)) {
+    const date = day.toISOString().slice(0, 10);
+    const sunrise = SearchRiseSet(Body.Sun, bengaluru, 1, new Date(date + 'T00:00:00+05:30'), 1);
+    if (!sunrise) throw new Error('Bengaluru sunrise could not be calculated');
+    // Each tithi spans 12 degrees of geocentric Sun–Moon elongation.
+    const index = Math.floor(MoonPhase(sunrise) / 12);
+    const title = index === 14 ? 'Purnima' : index === 29 ? 'Amavasya' : tithis[index % 15];
+    entries.push({ date, title, paksha: index < 15 ? 'Shukla' : 'Krishna', noClasses: title === 'Amavasya' });
+  }
+  return entries;
+}
